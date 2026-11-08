@@ -499,10 +499,10 @@ kbd{
 <div id="login">
   <div class="card">
     <div class="logo-row">
-      <div class="logo-mark">🦊</div>
-      <h1 class="display">Foxie</h1>
+      <div class="logo-mark">🍃</div>
+      <h1 class="display">Leafio</h1>
     </div>
-    <p class="sub">A closed, invite-only line. Enter the handle and password you were given — there is no sign-up here.</p>
+    <p class="sub">A closed, invite-only line. <br> Enter the handle and password you were given — there is no sign-up here.</p>
     <form id="loginForm" autocomplete="on">
       <div class="field">
         <label for="lgUser">Handle</label>
@@ -627,12 +627,12 @@ import {
    These are NOT secrets. Access is enforced by Auth + Firestore rules.
    =================================================================== */
 const firebaseConfig = {
-  apiKey: "YOUR_API_KEY",
-  authDomain: "YOUR_PROJECT.firebaseapp.com",
-  projectId: "YOUR_PROJECT",
-  storageBucket: "YOUR_PROJECT.appspot.com",
-  messagingSenderId: "YOUR_SENDER_ID",
-  appId: "YOUR_APP_ID"
+  apiKey: "AIzaSyBMpirq3Cdrg8EQ45yb2BlJ4U4Xrt32k8c",
+  authDomain: "free-chat-interface.firebaseapp.com",
+  projectId: "free-chat-interface",
+  storageBucket: "free-chat-interface.firebasestorage.app",
+  messagingSenderId: "913944928105",
+  appId: "1:913944928105:web:05f7aa0557e30668e867f8"
 };
 
 const EMAIL_SUFFIX = "@wire.local";  // keep as-is if you already created accounts with the old script
@@ -812,11 +812,7 @@ function logLocal(kind, detail){
 }
 
 /* ===================== AUTH ===================== */
-// Deliberately NOT top-level awaited: Safari (all versions before the
-// WebKit 27 module-loader rewrite) has a long-standing bug where a
-// top-level `await` can fail the entire module silently, especially on
-// iOS, leaving the whole page unresponsive with no visible error.
-setPersistence(auth, browserLocalPersistence).catch(()=>{});
+await setPersistence(auth, browserLocalPersistence).catch(()=>{});
 
 $('#loginForm').addEventListener('submit', async e=>{
   e.preventDefault();
