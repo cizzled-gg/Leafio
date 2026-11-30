@@ -1,0 +1,30 @@
+# Cloudflare Pages / Workers static assets: applied to every response.
+# CSP ships in REPORT-ONLY mode first. Open the site, use every feature (login, DMs, profile,
+# settings, emoji, file attach), check the browser console for "[Report Only]" violations, fix any,
+# THEN rename the header to Content-Security-Policy (see docs/CLOUDFLARE.md step 6).
+/*
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+  X-Frame-Options: DENY
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Resource-Policy: same-origin
+  Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()
+  Strict-Transport-Security: max-age=31536000
+  X-Robots-Tag: noindex, nofollow
+  Content-Security-Policy-Report-Only: default-src 'none'; script-src 'self' https://www.gstatic.com; style-src 'self' https://fonts.googleapis.com; style-src-attr 'unsafe-inline'; font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src https://firestore.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.googleapis.com https://firebaseinstallations.googleapis.com; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; upgrade-insecure-requests
+
+# HTML and JS must revalidate so a deploy is never served half old / half new.
+/index.html
+  Cache-Control: public, max-age=0, must-revalidate
+/app.js
+  Cache-Control: public, max-age=0, must-revalidate
+/leafio-crypto.js
+  Cache-Control: public, max-age=0, must-revalidate
+/leafio-safe.js
+  Cache-Control: public, max-age=0, must-revalidate
+/leafio-idle.js
+  Cache-Control: public, max-age=0, must-revalidate
+/leafio-theme.js
+  Cache-Control: public, max-age=0, must-revalidate
+/style.css
+  Cache-Control: public, max-age=0, must-revalidate

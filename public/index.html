@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="referrer" content="no-referrer" />
+<meta name="color-scheme" content="dark" />
+<title>Foxie</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Fraunces:opsz,wght@9..144,400;9..144,600;9..144,700&family=JetBrains+Mono:wght@400;600&family=Playfair+Display:wght@500;700&family=Space+Grotesk:wght@500;700&family=Cinzel:wght@500;700&family=Lobster&family=Bebas+Neue&family=Caveat:wght@600&family=Orbitron:wght@600&family=Righteous&family=Pacifico&family=VT323&family=Cormorant+Garamond:wght@500;700&family=Oswald:wght@500&family=Raleway:wght@500;700&family=Merriweather:wght@400;700&family=Comfortaa:wght@600&family=Abril+Fatface&family=Sora:wght@500;700&family=Silkscreen&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+<div id="aurora"><span></span><span></span><span></span></div>
+<div id="grain"></div>
+
+<!-- ===================== LOGIN ===================== -->
+<div id="login">
+  <div class="card">
+    <div class="logo-row">
+      <div class="logo-mark">🍃</div>
+      <h1 class="display">Leafio</h1>
+    </div>
+    <p class="sub">A closed, invite-only line. <br> Enter the handle and password you were given — there is no sign-up here.</p>
+    <div id="lgRating" class="rating" role="status" hidden></div>
+    <form id="loginForm" autocomplete="on">
+      <div class="field">
+        <label for="lgUser">Handle</label>
+        <input class="inp" type="text" id="lgUser" autocomplete="username" autocapitalize="none" spellcheck="false" required />
+      </div>
+      <div class="field">
+        <label for="lgPass">Password</label>
+        <input class="inp" type="password" id="lgPass" autocomplete="current-password" required />
+      </div>
+      <button type="submit" class="btn btn-primary" id="lgBtn">Enter</button>
+      <div class="note err" id="lgNote"></div>
+    </form>
+  </div>
+</div>
+
+<!-- ===================== APP ===================== -->
+<div id="app">
+  <div id="topbar">
+    <button class="tbtn" id="sideToggle" title="Menu" aria-label="Menu">☰</button>
+    <div class="top-brand">
+      <div class="logo-mark">🦊</div>
+      <div class="name display">Foxie</div>
+    </div>
+    <div class="spacer"></div>
+    <button class="tbtn" id="btnReq" title="Follow requests" aria-label="Follow requests">👥<span class="badge amber" id="bReq" style="display:none">0</span></button>
+    <button class="tbtn" id="btnNotif" title="Notifications" aria-label="Notifications">🔔<span class="badge" id="bNotif" style="display:none">0</span></button>
+    <button class="tbtn" id="btnPrivacy" title="Privacy centre" aria-label="Privacy centre">🛡<span class="badge" id="bPriv" style="display:none">0</span></button>
+    <button class="tbtn" id="btnLogs" title="Activity log" aria-label="Activity log">📜</button>
+    <button class="tbtn" id="btnSettings" title="Settings" aria-label="Settings">⚙</button>
+  </div>
+
+  <div id="body">
+    <div id="side">
+      <div id="side-scroll">
+        <div class="sec">Channel</div>
+        <div class="row active" id="rowEveryone" data-room="everyone">
+          <div class="hash">#</div>
+          <div class="label">everyone</div>
+          <div class="pill" id="pillEveryone" style="display:none">0</div>
+        </div>
+        <div class="sec">Direct <button id="btnFind" title="Find people" aria-label="Find people">＋</button></div>
+        <div id="dmList"></div>
+        <div class="empty-hint" id="dmHint">No conversations yet. Tap ＋ to find people — you both need to follow each other before a DM opens.</div>
+      </div>
+      <div id="me-bar">
+        <div class="av" id="meAv"><div class="dot on"></div></div>
+        <div class="txt">
+          <div class="n" id="meName">—</div>
+          <div class="u" id="meHandle">—</div>
+        </div>
+        <button class="tbtn" id="btnLogout" title="Log out" style="width:29px;height:29px;font-size:13px" aria-label="Log out">⏻</button>
+      </div>
+    </div>
+
+    <div id="main">
+      <div id="chatbar">
+        <div class="ident" id="chatIdent">
+          <div class="hash" id="chatAv">#</div>
+          <div style="min-width:0">
+            <div id="chat-title">everyone</div>
+            <div id="chat-sub">Open channel</div>
+          </div>
+        </div>
+        <div class="spacer"></div>
+        <button class="chip-btn" id="btnStars" title="Starred messages (only you see these)" aria-label="Starred messages (only you see these)">★ Starred</button>
+        <span class="lock-chip open" id="lockChip">⚠ Not encrypted</span>
+      </div>
+
+      <div id="pinbar" style="display:none"><button id="btnPins" type="button"></button></div>
+      <div id="msgs"><div class="stub">Loading…</div></div>
+      <div id="typing" aria-live="polite"></div>
+
+      <div id="composer">
+        <div id="compose-shell">
+          <div id="replybar" style="display:none"><span class="rb-text"></span><button id="replyX" type="button" title="Cancel reply" aria-label="Cancel reply">✕</button></div>
+          <div id="fmtbar">
+            <button class="fbtn b" data-cmd="bold" title="Bold" aria-label="Bold">B</button>
+            <button class="fbtn i" data-cmd="italic" title="Italic" aria-label="Italic">I</button>
+            <button class="fbtn u" data-cmd="underline" title="Underline" aria-label="Underline">U</button>
+            <button class="fbtn s" data-cmd="strikeThrough" title="Strikethrough" aria-label="Strikethrough">S</button>
+            <div class="fsep"></div>
+            <select class="fmt-select" id="fmtFont" title="Font" aria-label="Font"></select>
+            <select class="fmt-select" id="fmtSize" title="Size" style="max-width:64px" aria-label="Size">
+              <option value="1">S</option>
+              <option value="2" selected>M</option>
+              <option value="3">L</option>
+            </select>
+            <input type="color" class="swatch" id="fmtColor" value="#E8E6E1" title="Text colour" / aria-label="Text colour">
+            <button class="fbtn" id="fmtClear" title="Clear formatting" aria-label="Clear formatting">⨯</button>
+            <div class="fsep"></div>
+            <button class="fbtn" id="btnEmoji" title="Emoji" aria-label="Emoji">🙂</button>
+            <button class="fbtn" id="btnFile" title="Send a file via Wormhole" aria-label="Send a file via Wormhole">📎</button>
+            <button class="fbtn" id="btnPoll" title="Create a poll (#everyone)" aria-label="Create a poll (#everyone)">📊</button>
+          </div>
+          <div id="editor" contenteditable="true" role="textbox" aria-multiline="true" aria-label="Message" data-ph="Write something…" spellcheck="true"></div>
+          <div id="compose-foot">
+            <div class="hint"><kbd>Enter</kbd> send · <kbd>Shift</kbd>+<kbd>Enter</kbd> newline</div>
+            <button id="send">Send</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="emoji"></div>
+<div id="toasts" role="status" aria-live="polite"></div>
+<div class="scrim" id="scrim"><div id="sheetHost"></div></div>
+<script type="module" src="./app.js"></script>
+</body>
+</html>

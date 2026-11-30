@@ -1,0 +1,6 @@
+serviceAccountKey.json
+node_modules/
+my-accounts*.json
+.wrangler/
+.dev.vars
+*.log
