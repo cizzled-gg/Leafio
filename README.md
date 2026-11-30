@@ -1,4 +1,6 @@
 # LEAFIO (Mk 1 Full or v1.0.0)
+## Note
+Newer build in progress in branch
 ### Introduction: Why this is
 Have you ever thought of a chat website that provides E2EE without requiring to submit E-Mail? This is one such private line.<br>
 Privacy Acknowledgement: The entire codes are dictated or unilaterally checked by Claude Sonnet or Opus, with the same thread still saved for documentation, reference and trust.<br>
