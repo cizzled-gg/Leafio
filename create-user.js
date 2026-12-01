@@ -37,13 +37,16 @@ import { getFirestore, FieldValue } from 'firebase-admin/firestore';
 import { PRESET_IDS, accentOk, BACKGROUND_IDS } from './public/leafio-theme.js';
 
 function loadCredential() {
+  if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON_v2) {
+    return JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON_v2);
+  }
   if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
     return JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
   }
   const filePath = new URL('./serviceAccountKey.json', import.meta.url);
   if (existsSync(filePath)) return JSON.parse(readFileSync(filePath));
   console.error(
-    'No credential found. Set the FIREBASE_SERVICE_ACCOUNT_JSON Codespaces secret ' +
+    'No credential found. Set the FIREBASE_SERVICE_ACCOUNT_JSON_v2 Codespaces secret ' +
     '(recommended) or place serviceAccountKey.json next to this script. ' +
     'See the comment block at the top of this file.'
   );
