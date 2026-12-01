@@ -27,12 +27,12 @@ import { PRESETS, ALL_VARS, BACKGROUNDS, cleanBg, cleanTheme, effectiveTheme, th
    These are NOT secrets. Access is enforced by Auth + Firestore rules.
    =================================================================== */
 const firebaseConfig = {
-  apiKey: "AIzaSyBMpirq3Cdrg8EQ45yb2BlJ4U4Xrt32k8c",
-  authDomain: "free-chat-interface.firebaseapp.com",
-  projectId: "free-chat-interface",
-  storageBucket: "free-chat-interface.firebasestorage.app",
-  messagingSenderId: "913944928105",
-  appId: "1:913944928105:web:05f7aa0557e30668e867f8"
+  apiKey: "AIzaSyC9_J46M9vXiG6L2XgYn31ja2D-2lLvF9Y",
+  authDomain: "leafio-v2.firebaseapp.com",
+  projectId: "leafio-v2",
+  storageBucket: "leafio-v2.firebasestorage.app",
+  messagingSenderId: "176591320120",
+  appId: "1:176591320120:web:e5d73b459cf0664cb9e2cd"
 };
 
 const EMAIL_SUFFIX = "@wire.local";  // keep as-is if you already created accounts with the old script
