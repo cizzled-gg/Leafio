@@ -37,8 +37,8 @@ import { getFirestore, FieldValue } from 'firebase-admin/firestore';
 import { PRESET_IDS, accentOk, BACKGROUND_IDS } from './public/leafio-theme.js';
 
 function loadCredential() {
-  if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON_v2) {
-    return JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON_v2);
+  if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON_V2) {
+    return JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON_V2);
   }
   if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
     return JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
