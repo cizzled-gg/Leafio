@@ -20,14 +20,21 @@
 //   npm install
 //   node create-user.js add alice "a long passphrase"
 //   node create-user.js list
-//   node create-user.js passwd alice "a new passphrase"
+//   node create-user.js passwd alice "a new passphrase"   (also resets their DM key)
+//   node create-user.js reset-key alice                   (new DM key, password unchanged)
+//   node create-user.js disable alice / enable alice      (revocation switch, signs them out everywhere)
 //   node create-user.js remove alice
-//   node create-user.js migrate      <- run ONCE if you had accounts from the old script
+//   node create-user.js migrate        <- run ONCE if you had accounts from the old script
+//   node create-user.js migrate-keys   <- run ONCE after deploying the hardened rules (see docs/CHANGES.md)
+//   node create-user.js migrate-members <- run ONCE: gives every existing account the `member` claim the rules now require
+//   node create-user.js flag leafio off "Maintenance until 18:00"   (remote switch read by the game; `on` re-enables)
+//   node create-user.js link alice bob / unlink alice bob            (mutual follow without the request dance: for test accounts)
 
 import { readFileSync, existsSync } from 'fs';
 import { initializeApp, cert } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
-import { getFirestore } from 'firebase-admin/firestore';
+import { getFirestore, FieldValue } from 'firebase-admin/firestore';
+import { PRESET_IDS, accentOk, BACKGROUND_IDS } from './public/leafio-theme.js';
 
 function loadCredential() {
   if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
@@ -47,12 +54,36 @@ initializeApp({ credential: cert(loadCredential()) });
 const auth = getAuth();
 const db = getFirestore();
 
-// Must match EMAIL_SUFFIX in index.html. Do not change it once accounts exist —
+// Must match EMAIL_SUFFIX in public/app.js. Do not change it once accounts exist —
 // it is baked into every account's login email.
 const EMAIL_SUFFIX = '@wire.local';
 
 const [, , cmd, a, b] = process.argv;
 const clean = s => String(s || '').trim().toLowerCase();
+const MIN_PASSWORD = 12;     // it also locks the DM key; must match MIN_PASSWORD in public/app.js
+
+// custom claims are replaced as a whole by the Admin SDK, so always merge into what is there (member + mod)
+async function patchClaims(uid, patch) {
+  const u = await auth.getUser(uid);
+  await auth.setCustomUserClaims(uid, { ...(u.customClaims || {}), ...patch });
+}
+
+// Forget the account's DM identity (public key + password-locked private key). The next login on the
+// website generates a fresh one, and everyone who talked to them sees a visible "key changed" warning.
+async function resetIdentity(uid) {
+  await db.collection('userSecrets').doc(uid).delete().catch(() => {});
+  await db.collection('users').doc(uid).update({
+    publicKey: FieldValue.delete(),
+    wrappedPrivateKey: FieldValue.delete(),
+    keyCreatedAt: FieldValue.delete()
+  }).catch(() => {});
+}
+async function uidOf(handle) {
+  const h = clean(handle);
+  const snap = await db.collection('usernames').doc(h).get();
+  const email = snap.exists ? snap.data().loginEmail : h + EMAIL_SUFFIX;
+  return (await auth.getUserByEmail(email)).uid;
+}
 
 async function addUser(handle, password) {
   const h = clean(handle);
@@ -60,12 +91,13 @@ async function addUser(handle, password) {
     console.error('Handle must be 2-24 chars: lowercase letters, numbers, dot, underscore, hyphen.');
     process.exit(1);
   }
-  if (!password || password.length < 8) {
-    console.error('Password must be at least 8 characters. It also protects their DM key, so longer is genuinely better.');
+  if (!password || password.length < MIN_PASSWORD) {
+    console.error(`Password must be at least ${MIN_PASSWORD} characters. It also locks their DM key, so longer is genuinely better.`);
     process.exit(1);
   }
   const email = h + EMAIL_SUFFIX;
   const user = await auth.createUser({ email, password, displayName: h });
+  await patchClaims(user.uid, { member: true });                // the rules only admit accounts that carry this claim
 
   await db.collection('users').doc(user.uid).set({
     username: h,
@@ -91,15 +123,31 @@ async function addUser(handle, password) {
 
 async function setPassword(handle, password) {
   const h = clean(handle);
-  if (!password || password.length < 8) { console.error('Password must be at least 8 characters.'); process.exit(1); }
-  const snap = await db.collection('usernames').doc(h).get();
-  const email = snap.exists ? snap.data().loginEmail : h + EMAIL_SUFFIX;
-  const user = await auth.getUserByEmail(email);
-  await auth.updateUser(user.uid, { password });
-  console.log(`Password reset for @${h}.`);
-  console.warn('WARNING: their existing encrypted DMs are now permanently unreadable.');
-  console.warn('Their DM key was locked with the OLD password and only they could re-wrap it.');
+  if (!password || password.length < MIN_PASSWORD) { console.error(`Password must be at least ${MIN_PASSWORD} characters.`); process.exit(1); }
+  const uid = await uidOf(h);
+  await auth.updateUser(uid, { password });
+  await auth.revokeRefreshTokens(uid);          // signs the old password out of every device
+  await resetIdentity(uid);                     // the old key is locked by the old password: without this they could never get a usable key again
+  console.log(`Password reset for @${h}; all their sessions were signed out.`);
+  console.warn('WARNING: their DM key was reset. Existing encrypted DMs are now permanently unreadable,');
+  console.warn('and their contacts will see a "key changed" warning. A new key is created at their next login.');
   console.warn('The #everyone channel is unaffected. This is inherent to end-to-end encryption.');
+}
+
+async function resetKey(handle) {
+  const h = clean(handle);
+  await resetIdentity(await uidOf(h));
+  console.log(`DM key reset for @${h}. A new one is created at their next login; contacts see a "key changed" warning.`);
+}
+
+async function setDisabled(handle, disabled) {
+  const h = clean(handle);
+  const uid = await uidOf(h);
+  await auth.updateUser(uid, { disabled });
+  await patchClaims(uid, { member: !disabled });
+  if (disabled) await auth.revokeRefreshTokens(uid);
+  console.log(`@${h} is now ${disabled ? 'DISABLED and signed out everywhere' : 'enabled'}.`);
+  if (disabled) console.log('A token already issued stays valid for up to one hour; after that every request is refused.');
 }
 
 async function removeUser(handle) {
@@ -109,6 +157,7 @@ async function removeUser(handle) {
   const user = await auth.getUserByEmail(email);
   await auth.deleteUser(user.uid);
   await db.collection('users').doc(user.uid).delete();
+  await db.collection('userSecrets').doc(user.uid).delete().catch(() => {});
   await db.collection('usernames').doc(h).delete().catch(() => {});
   console.log(`Removed @${h}. Their past messages remain in the database.`);
 }
@@ -119,10 +168,12 @@ async function listUsers() {
     const uid = u.uid;
     const d = await db.collection('users').doc(uid).get();
     const p = d.exists ? d.data() : {};
+    const sec = await db.collection('userSecrets').doc(uid).get();
+    const keyState = !p.publicKey ? 'key:no     ' : sec.exists ? 'key:yes    ' : p.wrappedPrivateKey ? 'key:LEGACY ' : 'key:NO-BACKUP';
     console.log(
       (p.username || u.email.replace(EMAIL_SUFFIX, '')).padEnd(20),
       (p.displayName || '-').padEnd(20),
-      p.publicKey ? 'key:yes' : 'key:no ',
+      keyState, u.disabled ? 'DISABLED' : '        ',
       uid
     );
   }
@@ -154,22 +205,153 @@ async function migrate() {
   console.log(`Migrated ${n} account(s). Existing passwords are unchanged.`);
 }
 
+// Moves password-wrapped private keys off the world-readable profile into userSecrets/{uid}
+// (owner-only). Accounts also migrate themselves at their next login; this closes the window for everyone now.
+async function migrateKeys() {
+  const snap = await db.collection('users').get();
+  let n = 0;
+  for (const d of snap.docs) {
+    const w = d.data().wrappedPrivateKey;
+    if (!w) continue;
+    const secret = db.collection('userSecrets').doc(d.id);
+    if (!(await secret.get()).exists) await secret.set({ wrapped: w, updatedAt: new Date() });
+    await d.ref.update({ wrappedPrivateKey: FieldValue.delete() });
+    n++;
+  }
+  console.log(`Moved ${n} wrapped key(s) into userSecrets.`);
+  console.log('NOTE: until now every signed-in member could read these. Anyone whose password is short or guessable');
+  console.log('should change it (Settings -> Security) so the DM key is re-locked.');
+}
+
+// Every account that has a profile document becomes a member. Run once when deploying the rules that require the claim.
+async function migrateMembers() {
+  const list = await auth.listUsers(1000);
+  let n = 0;
+  for (const u of list.users) {
+    const d = await db.collection('users').doc(u.uid).get();
+    if (!d.exists || u.disabled) continue;
+    await patchClaims(u.uid, { member: true });
+    n++;
+  }
+  console.log(`Enabled ${n} account(s). People already signed in pick the claim up automatically within a minute of their next page load.`);
+}
+
+// Remote on/off switch. Clients read config/<name> when the private chat opens (contract 1.3).
+async function setFlag(name, state, message) {
+  if (name !== 'leafio') { console.error('The only flag is "leafio".'); process.exit(1); }
+  if (state !== 'on' && state !== 'off') { console.error('Use: flag leafio on|off ["message shown to users"]'); process.exit(1); }
+  await db.collection('config').doc(name).set({ enabled: state === 'on', message: String(message || '').slice(0, 200), updatedAt: new Date() });
+  console.log(`config/${name}: ${state.toUpperCase()}${message ? ' — "' + message + '"' : ''}`);
+}
+
+// Mutual follow for test setups. Real users go through request + accept on the website.
+async function link(h1, h2, on) {
+  const u1 = await uidOf(h1), u2 = await uidOf(h2);
+  for (const [f, t] of [[u1, u2], [u2, u1]]) {
+    const ref = db.collection('follows').doc(`${f}_${t}`);
+    if (on) { await ref.set({ from: f, to: t, createdAt: new Date() }); await db.collection('followRequests').doc(`${f}_${t}`).delete().catch(() => {}); }
+    else await ref.delete();
+  }
+  console.log(`@${clean(h1)} and @${clean(h2)} are ${on ? 'now mutual followers' : 'no longer following each other'}.`);
+}
+
+// Moderators can pin messages in #everyone. The claim is read from the sign-in token: it takes effect at the person's next sign-in
+// (or within an hour), and the rules re-check it on every write.
+async function setMod(handle, on) {
+  const h = clean(handle);
+  await patchClaims(await uidOf(h), { mod: on });
+  console.log(`@${h} is ${on ? 'now a moderator' : 'no longer a moderator'} (takes effect at their next sign-in).`);
+}
+
+// Moves every account's "mutuals only" game links off the world-readable profile into profilePrivate (mutual followers only).
+// Accounts also do this themselves at their next sign-in; this closes the exposure for everyone now.
+async function migratePrivateLinks() {
+  const snap = await db.collection('users').get();
+  let n = 0;
+  for (const d of snap.docs) {
+    const links = Array.isArray(d.data().gameLinks) ? d.data().gameLinks : [];
+    const mutual = links.filter(l => l && l.visibility === 'mutuals' && l.game && l.handle);
+    if (!mutual.length) continue;
+    const ref = db.collection('profilePrivate').doc(d.id);
+    const old = await ref.get();
+    const have = old.exists && Array.isArray(old.data().links) ? old.data().links : [];
+    const seen = new Set(have.map(l => (l.game + '|' + l.handle).toLowerCase()));
+    const merged = [...have, ...mutual.filter(l => !seen.has((l.game + '|' + l.handle).toLowerCase())).map(l => ({ game: String(l.game).slice(0, 28), handle: String(l.handle).slice(0, 40) }))].slice(0, 12);
+    await ref.set({ links: merged, avail: old.exists ? (old.data().avail || null) : null, updatedAt: new Date() });
+    await d.ref.update({ gameLinks: links.filter(l => l && l.visibility === 'everyone') });
+    n++;
+  }
+  console.log(`Moved the mutuals-only links of ${n} account(s) into profilePrivate.`);
+  console.log('Until now every signed-in member could read those links, whatever the setting said.');
+}
+
+// Owner-wide theme: `theme global <preset> [#accent] [forced]` (forced overrides everybody's own choice), `theme clear`.
+async function setGlobalTheme(sub, preset, accent, forced) {
+  const ref = db.collection('config').doc('theme');
+  if (sub === 'clear') { await ref.delete(); console.log('Global theme (and background) removed.'); return; }
+  if (sub === 'bg') {                                        // `theme bg <id|none>`: thread background for everyone
+    if (preset === 'none') { await ref.set({ bg: FieldValue.delete(), updatedAt: new Date() }, { merge: true }); console.log('Global thread background removed.'); return; }
+    if (!BACKGROUND_IDS.includes(preset)) { console.error('Use: theme bg <' + BACKGROUND_IDS.join('|') + '|none>'); process.exit(1); }
+    await ref.set({ bg: preset, updatedAt: new Date() }, { merge: true }); console.log('Global thread background: ' + preset); return;
+  }
+  if (sub !== 'global' || !PRESET_IDS.includes(preset)) { console.error('Use: theme global <' + PRESET_IDS.join('|') + '> [#rrggbb] [forced]   |   theme clear'); process.exit(1); }
+  if (accent && accent !== 'forced' && !accentOk(accent)) { console.error('The accent must look like #rrggbb.'); process.exit(1); }
+  const acc = accent && accent !== 'forced' ? accent.toLowerCase() : null;
+  const f = forced === 'forced' || accent === 'forced';
+  await ref.set({ preset, accent: acc, forced: f, updatedAt: new Date() }, { merge: true });   // merge keeps a background set with `theme bg`
+  console.log(`Global theme: ${preset}${acc ? ' ' + acc : ''}${f ? ' (FORCED for everyone)' : ' (default; people may choose their own)'}`);
+}
+
+// Login-screen rating: `rating set <0-5> [count] [label...]`, `rating clear`. The document is public (shown before sign-in).
+async function setRating(sub, value, count, ...label) {
+  const ref = db.collection('config').doc('rating');
+  if (sub === 'clear') { await ref.delete(); console.log('Rating removed.'); return; }
+  const v = Number(value);
+  if (sub !== 'set' || !Number.isFinite(v) || v < 0 || v > 5) { console.error('Use: rating set <0-5> [count] [label]   |   rating clear'); process.exit(1); }
+  const c = count !== undefined && /^\d+$/.test(count) ? Number(count) : null;
+  const l = (c === null && count !== undefined ? [count, ...label] : label).join(' ').slice(0, 40);
+  await ref.set({ value: Math.round(v * 10) / 10, count: c, label: l, updatedAt: new Date() });
+  console.log(`Rating shown on the login screen: ${Math.round(v * 10) / 10}/5${c !== null ? ' (' + c + ')' : ''}${l ? ' "' + l + '"' : ''}`);
+}
+
 const run = {
-  add:     () => addUser(a, b),
-  passwd:  () => setPassword(a, b),
-  remove:  () => removeUser(a),
-  list:    () => listUsers(),
-  migrate: () => migrate()
+  theme:        () => setGlobalTheme(clean(a), clean(b), process.argv[5], process.argv[6]),
+  rating:       () => setRating(clean(a), clean(b), process.argv[5], ...process.argv.slice(6)),
+  'migrate-private-links': () => migratePrivateLinks(),
+  mod:          () => setMod(b, clean(a) === 'add' ? true : clean(a) === 'remove' ? false : (console.error('Use: mod add|remove <handle>'), process.exit(1))),
+  flag:         () => setFlag(clean(a), clean(b), process.argv[5]),
+  link:         () => link(a, b, true),
+  unlink:       () => link(a, b, false),
+  add:          () => addUser(a, b),
+  'migrate-members': () => migrateMembers(),
+  passwd:       () => setPassword(a, b),
+  'reset-key':  () => resetKey(a),
+  disable:      () => setDisabled(a, true),
+  enable:       () => setDisabled(a, false),
+  remove:       () => removeUser(a),
+  list:         () => listUsers(),
+  migrate:      () => migrate(),
+  'migrate-keys': () => migrateKeys()
 }[cmd];
 
 if (!run) {
   console.log([
     'Usage:',
     '  node create-user.js add <handle> <password>',
-    '  node create-user.js passwd <handle> <newpassword>   (destroys their DM history)',
+    '  node create-user.js passwd <handle> <newpassword>   (also resets their DM key: history is lost)',
+    '  node create-user.js reset-key <handle>               (new DM key, password unchanged)',
+    '  node create-user.js disable <handle> | enable <handle>',
     '  node create-user.js remove <handle>',
     '  node create-user.js list',
-    '  node create-user.js migrate                          (run once, for old accounts)'
+    '  node create-user.js migrate                          (run once, for old accounts)',
+    '  node create-user.js migrate-keys                     (run once after deploying the hardened rules)',
+    '  node create-user.js migrate-members                  (run once: gives existing accounts the member claim)',
+    '  node create-user.js flag leafio on|off ["message"]   (remote switch for the game)',
+    '  node create-user.js mod add|remove <handle>          (moderators can pin in #everyone)',
+    '  node create-user.js theme global <preset> [#rrggbb] [forced] | theme bg <dusk|aurora|ember|grid|none> | theme clear   (owner-wide theme / thread background)',
+    '  node create-user.js rating set <0-5> [count] [label] | rating clear   (rating shown on the login screen; public)',
+    '  node create-user.js migrate-private-links            (run once: moves "mutuals only" game links to the private record)',
+    '  node create-user.js link <handle> <handle> | unlink <handle> <handle>   (mutual follow for test accounts)'
   ].join('\n'));
   process.exit(0);
 }

@@ -1,0 +1,7 @@
+{
+  // Cloudflare "Workers with static assets" deployment. Cloudflare Pages ignores this file:
+  // for Pages set  Build command: (none)   Build output directory: public   (docs/CLOUDFLARE.md).
+  "name": "leafio",
+  "compatibility_date": "2026-11-01",
+  "assets": { "directory": "./public" }
+}
