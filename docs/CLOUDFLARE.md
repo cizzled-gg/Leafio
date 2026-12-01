@@ -5,7 +5,19 @@ Scope: hosting the **static site in `public/`**. Firestore and Firebase Auth sta
 ## What you need
 A Cloudflare account (2FA on), this repo on GitHub (2FA on), access to the Firebase console and the Google Cloud console of the same project.
 
-## Steps
+## Test deployment first: branch `experiment` + a second Firebase project (do these in this order)
+
+Why a second project: Firestore rules are **project-wide**. Publishing the new rules on the live project breaks the old site for everyone at once. A second, empty project has no such risk, and the preview can be thrown away.
+
+1. **Push the repository contents to the branch** (unzip first; the repo root must contain `public/`, `firestore.rules`, `package.json`, not a `Leafio-fixed/` folder and not the zip). If old site files sit at the repo root on that branch, delete them there: Cloudflare only serves `public/`. **Do not connect Cloudflare yet.** Until step 2, `public/app.js` still points at the LIVE Firebase project, and a new client should not be used against live data.
+   The push also starts the GitHub Actions workflow (tab *Actions*): its `checks` job is the first real run of the CI, and its `rules` job is the first run of `tests/rules.test.mjs` in the emulator. Read both results; a red `rules` job is useful news, not a failure of the push.
+2. **Set up the second Firebase project (GitHub Codespace on the `experiment` branch):** repository page -> *Code* -> *Codespaces* -> *Create codespace on experiment*. In its terminal: `bash tools/setup-preview.sh <new-project-id>` (for example `leafio-test-4821`; project ids are global, so pick something unusual). The script signs you in, creates the project, web app and Firestore database if they are missing, writes the new project's config into `public/app.js`, publishes `firestore.rules` and turns Email/Password sign-in on. It refuses the live project id and the `main` branch. Then do by hand what it prints (sign-up off, a service-account key, `create-user.js add alice` / `add bob` / `link alice bob`) and push the config commit. *Codespaces run Linux, which is why this is a shell script and not a `.bat` file.*
+3. **Cloudflare, no Codespace needed:** dashboard -> *Workers & Pages* -> *Create* -> *Pages* -> *Connect to Git* -> pick the repo. For this test project set **Production branch = `experiment`**, **Build command = (empty)**, **Build output directory = `public`**, *Save and Deploy*. You get `https://<project>.pages.dev`; every later push to the branch redeploys it. (Pages also gives every non-production branch its own preview address `<branch>.<project>.pages.dev`. If you use *Workers Builds* instead: connect the repo to a Worker, *Settings -> Build -> Branch control*, tick **Builds for non-production branches**; the preview URL is under *Previews*. Both are from Cloudflare's current documentation.)
+   *With a Codespace instead:* `npx wrangler pages deploy public --project-name <name> --branch=experiment` uploads directly, but it needs a Cloudflare login inside the Codespace (an API token in `CLOUDFLARE_API_TOKEN`; `wrangler login` redirects to localhost and usually fails there), which is why the dashboard route is simpler.
+4. **Add the Cloudflare host to the test project:** Firebase console -> Authentication -> Settings -> *Authorized domains*. Open the URL, sign in as alice, open the browser console, and walk the checklist at the end of `docs/CHANGES.md` with alice and bob.
+5. **Before this branch is ever merged into the live branch,** revert the one commit that changed `firebaseConfig` (`git revert <id>`): the live site must keep the live project's config. Then follow *Cut over* below.
+
+## Steps (the full production procedure)
 
 1. **Pick the permanent address first.** The cached encryption key, the Firebase session and device pins are stored per *origin*. Moving later signs everyone out and re-prompts everyone. A custom domain is best; `*.pages.dev` works but you cannot take it with you.
 2. **Create the project.**

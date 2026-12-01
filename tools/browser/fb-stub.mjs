@@ -67,20 +67,48 @@ const runQuery = (qq) => {
   const docs = rows.map(({ p }) => snapOf(p));
   return { docs, size: docs.length, empty: docs.length === 0, forEach: f => docs.forEach(f), docChanges: () => docs.map(d => ({ type: 'added', doc: d })) };
 };
-export const getDoc = async (ref) => snapOf(ref.path);
-export const getDocs = async (q) => runQuery(q);
+const S_reads = S.reads = S.reads || [];
+const logRead = (kind, path) => { if (!S_reads.some(r => r.kind === kind && r.path === path)) S_reads.push({ kind, path }); };
+export const getDoc = async (ref) => { logRead('get', ref.path); return snapOf(ref.path); };
+export const getDocs = async (q) => { logRead('list', q.__q ? q.col.path : q.path); return runQuery(q); };
 const notify = (path) => watchers.forEach(w => {
   const t = w.target;
   if (t.__doc && t.path === path) w.cb(snapOf(path));
   else if (!t.__doc && (t.__q ? t.col.path : t.path) === parentOf(path)) w.cb(runQuery(t));
 });
-export const setDoc = async (ref, data, opts) => { store.set(ref.path, opts && opts.merge ? apply(data, store.get(ref.path)) : apply(data, {})); notify(ref.path); };
-export const updateDoc = async (ref, data) => { if (!store.has(ref.path)) { const e = new Error('not-found'); e.code = 'not-found'; throw e; } store.set(ref.path, apply(data, store.get(ref.path))); notify(ref.path); };
-export const addDoc = async (col, data) => { const id = 'auto' + Math.random().toString(36).slice(2, 10); const p = col.path + '/' + id; store.set(p, apply(data, {})); notify(p); return { id, path: p }; };
-export const deleteDoc = async (ref) => { store.delete(ref.path); notify(ref.path); };
-export const writeBatch = () => { const ops = []; const b = { set: (r, d, o) => (ops.push(() => setDoc(r, d, o)), b), update: (r, d) => (ops.push(() => updateDoc(r, d)), b), delete: r => (ops.push(() => deleteDoc(r)), b), commit: async () => { for (const f of ops) await f(); } }; return b; };
+// Every write the page attempts is logged in S.writes ({op, path, data, ok}); tools/rules-shape.mjs compares that log with firestore.rules.
+// S.deny = path => boolean lets a test make the stand-in refuse a write the way Firestore rules would (error code permission-denied).
+// A batch is ATOMIC like the real one: if any operation is refused, nothing in the batch is applied.
+const S_writes = S.writes = S.writes || [];
+const refuse = (path) => { const e = new Error('permission-denied: ' + path); e.code = 'permission-denied'; return e; };
+const preflight = (op, path) => { if (S.deny && S.deny(path)) throw refuse(path); if (op === 'update' && !store.has(path)) { const e = new Error('not-found'); e.code = 'not-found'; throw e; } };
+const log = (op, path, data, opts) => S_writes.push({ op, path, data: data === undefined ? undefined : clone(data), merge: !!(opts && opts.merge) });
+const doSet = (ref, data, opts) => { store.set(ref.path, opts && opts.merge ? apply(data, store.get(ref.path)) : apply(data, {})); notify(ref.path); };
+const doUpdate = (ref, data) => { store.set(ref.path, apply(data, store.get(ref.path))); notify(ref.path); };
+const doDelete = (ref) => { store.delete(ref.path); notify(ref.path); };
+export const setDoc = async (ref, data, opts) => { preflight('set', ref.path); log('set', ref.path, data, opts); doSet(ref, data, opts); };
+export const updateDoc = async (ref, data) => { preflight('update', ref.path); log('update', ref.path, data); doUpdate(ref, data); };
+export const addDoc = async (col, data) => { const id = 'auto' + Math.random().toString(36).slice(2, 10); const p = col.path + '/' + id; preflight('set', p); log('add', p, data); doSet({ path: p }, data); return { id, path: p }; };
+export const deleteDoc = async (ref) => { preflight('delete', ref.path); log('delete', ref.path); doDelete(ref); };
+export const writeBatch = () => {
+  const ops = [];
+  const b = {
+    set: (r, d, o) => (ops.push({ op: 'set', r, d, o }), b),
+    update: (r, d) => (ops.push({ op: 'update', r, d }), b),
+    delete: r => (ops.push({ op: 'delete', r }), b),
+    commit: async () => {
+      for (const o of ops) preflight(o.op, o.r.path);                      // all-or-nothing: refuse before applying anything
+      for (const o of ops) {
+        if (o.op === 'set') { log('set', o.r.path, o.d, o.o); doSet(o.r, o.d, o.o); }
+        else if (o.op === 'update') { log('update', o.r.path, o.d); doUpdate(o.r, o.d); }
+        else { log('delete', o.r.path); doDelete(o.r); }
+      }
+    } };
+  return b;
+};
 S.put = (path, data) => { store.set(path, structuredClone(data)); notify(path); };   // test hook: write as 'someone else' and notify listeners
 export const onSnapshot = (target, cb, errCb) => {
+  logRead(target.__doc ? 'get' : 'list', target.__doc ? target.path : (target.__q ? target.col.path : target.path));
   const w = { target, cb: typeof cb === 'function' ? cb : (cb && cb.next) || (() => {}) };
   watchers.add(w);
   setTimeout(() => { try { w.cb(target.__doc ? snapOf(target.path) : runQuery(target)); } catch (e) { console.error('snapshot cb', e); if (errCb) errCb(e); } }, 0);

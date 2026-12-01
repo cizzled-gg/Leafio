@@ -1,13 +1,13 @@
 {
   "name": "leafio",
-  "version": "2.4.0",
+  "version": "2.4.2",
   "private": true,
   "type": "module",
   "description": "Leafio chat: static web client (public/), Firestore rules, admin CLI (create-user.js).",
   "engines": { "node": ">=20" },
   "scripts": {
     "check": "bash tools/check-all.sh",
-    "test": "node --test tests/crypto.test.mjs tests/safe.test.mjs tests/idle.test.mjs tests/theme.test.mjs",
+    "test": "node --test tests/crypto.test.mjs tests/safe.test.mjs tests/idle.test.mjs tests/theme.test.mjs tests/rules-shape.test.mjs tests/probe.test.mjs tests/setup-preview.test.mjs",
     "test:rules": "firebase emulators:exec --only firestore --project demo-leafio \"node --test tests/rules.test.mjs\"",
     "vectors": "node tools/gen-vectors.mjs",
     "probe": "node tools/probe.mjs",

@@ -28,9 +28,14 @@ node tools/probe.mjs --i-own-this-project --project <id> --key <apiKey> --site h
 node tools/probe.mjs --i-own-this-project --project <id> --key <apiKey> --site https://<host> \
      --user <test-handle> --password <test-password> --writes                                              # + hostile-member writes
 npm install && npm run test:rules                                                                          # rules in the emulator
-npm test                                                                                                   # crypto + rendering
+npm test                                                                                                   # crypto, rendering, idle, theme + rules cross-check + probe self-tests (73)
+npm run test:browser                                                                                       # 119 checks in Chromium, incl. the page-vs-rules cross-check
 ```
-`probe.mjs` checks, with an exact-403-or-it-doesn't-count rule: **A** sign-up/anonymous/enumeration, **B** every collection without a token, **C** a *self-registered stranger* (only if sign-up turned out to be open), **D** a hostile member (forged sender, cross-account writes, notification injection, reaction forgery, key with private scalar, external avatar, oversized fields, `javascript:` attachment), **E** hosting (CSP enforced, no inline script/eval, nosniff, framing, referrer policy, repo files not published, no secret-shaped strings in the shipped JS), **F** whether the key works for billable Google APIs. It refuses to run without `--i-own-this-project`, never brute-forces and never floods. *Its logic was validated against a mock server (secure, open-sign-up and leaky variants); it has not been run against live Firebase.*
+`probe.mjs` checks, with an exact-403-or-it-doesn't-count rule: **A** sign-up/anonymous/enumeration, **B** every collection without a token, **C** a *self-registered stranger* (only if sign-up turned out to be open), **D** a hostile member (forged sender, cross-account writes, notification injection, reaction forgery, key with private scalar, external avatar, oversized fields, `javascript:` attachment), **E** hosting (CSP enforced, no inline script/eval, nosniff, framing, referrer policy, repo files not published, no secret-shaped strings in the shipped JS), **F** whether the key works for billable Google APIs. It refuses to run without `--i-own-this-project`, never brute-forces and never floods. `--no-key-scope` skips the Google API-key checks (F).
+
+**Read a PASS in D correctly.** A refusal only proves something if the same request, made valid, is accepted. Since Mk 2.4.1 the probe first makes a valid server-time write (**D0d**, your own presence) and a valid own message (**D23c**) and an own edit (**D23a**); if a control is refused it reports INCONCLUSIVE and does not run the attack checks. The attack writes use `documents:commit` with `REQUEST_TIME`, so they are refused for the property they test (forged uid, size, URL, extra key) and not because of a wrong timestamp. D25 turns the probe's own message into a tombstone: one deleted stub per run stays in `#everyone` of the project you probe (rules forbid removing it), so use a dummy project.
+
+*Its logic is tested against a mock server (`tests/probe.test.mjs`: secure server all PASS, leaky server FAIL, refused control stops the run). It has never been run against live Firebase, and whether the real rules accept a `REQUEST_TIME` transform as `== request.time` is unknown until D0d runs.*
 
 ## 2. What an inspector can learn, and what stops them
 
@@ -61,16 +66,21 @@ npm test                                                                        
 ### B. Authorization (the rules)
 Run `npm run test:rules` (≈45 cases) and probe **B/D**. Additionally, by hand in the console of a test project: create documents **with the Admin SDK / console** that a client could never write (legacy shapes, wrong types) and check the page copes (see E).
 
-| ID | Test | Expected |
-|---|---|---|
-| B1 | Read another user's `userSecrets`, DMs, notifications, typing, follow edges | refused |
-| B2 | Write as another uid (messages, reactions, notifications, profile) | refused |
-| B3 | Publish a key with the private scalar; external avatar URL; 100 kB bio; non-hex colour | refused |
-| B4 | DM message with plaintext, extra fields, `v:1`, oversize `ct`, top-level `file` | refused |
-| B5 | Message after unfollow | refused |
-| B6 | Replay a DM ciphertext into another thread / change its message id / flip its `uid` (requires admin write) | page shows "can't read this message", never plaintext |
-| B7 | Thread id with reversed participants | refused |
-| B8 | Notification of a type other than the two follow kinds, or to a stranger | refused |
+| ID | Test | Expected | How |
+|---|---|---|---|
+| B1 | Read another user's `userSecrets`, DMs, notifications, typing, follow edges | refused | probe D2, `rules.test.mjs` (**unrun**) |
+| B2 | Write as another uid (messages, reactions, notifications, profile) | refused | see `rules.test.mjs` (**unrun**), probe D |
+| B3 | Publish a key with the private scalar; external avatar URL; 100 kB bio; non-hex colour | refused | see `rules.test.mjs` (**unrun**), probe D |
+| B4 | DM message with plaintext, extra fields, `v:1`, oversize `ct`, top-level `file` | refused | see `rules.test.mjs` (**unrun**), probe D |
+| B5 | Message after unfollow | refused | see `rules.test.mjs` (**unrun**), probe D |
+| B6 | Replay a DM ciphertext into another thread / change its message id / flip its `uid` (requires admin write) | page shows "can't read this message", never plaintext | see `rules.test.mjs` (**unrun**), probe D |
+| B7 | Thread id with reversed participants | refused | see `rules.test.mjs` (**unrun**), probe D |
+| B8 | Notification of a type other than the two follow kinds, or to a stranger | refused | probe D5 |
+| B9 | Edit your own message skipping a revision (rev + 2); edit someone else's message; edit a poll | refused | probe D23 / D24; `rules.test.mjs` (**unrun**) |
+| B10 | A non-moderator writes the `#everyone` pins; a participant pins more than 5 in a DM | refused | probe D19; `rules.test.mjs` (**unrun**) |
+| B11 | Read another member's `profilePrivate` without a mutual follow; write someone else's | refused | probe D20 (+ D20a control); `rules.test.mjs` (**unrun**) |
+| B12 | A theme whose accent carries CSS, an uppercase or non-hex accent, or a preset not on the list | refused | probe D21 / D22; `rules.test.mjs` (**unrun**) |
+| B13 | Forge another member's presence, reaction, read markers or typing stamp | refused | probe D6 / D7 / D15 / D16 |
 
 ### C. Client robustness (what the page does with hostile *data*)
 Members can write arbitrary JSON straight to Firestore, so the page must treat everything it reads as untrusted. Rules now block most shapes, but **old documents, admin-written documents and decrypted envelopes from a peer** are still untrusted.
@@ -89,10 +99,12 @@ Inject these in a **test project** (console or Admin SDK) one at a time into `ro
 | C8 | Reaction doc with a 10 000-char emoji; 5 000 reactions on one message | capped by query limit; page stays responsive |
 | C11 | Poll abuse: 1 or 7 options, empty/long/non-string option, `closesAt` in the past or > 30 days or not a number, poll with `rich`/`file`, question > 200, editing a poll, voting as another uid / with a bad index / with a forged time / on a closed, deleted or non-poll message, withdrawing someone else's vote | refused | `tests/rules.test.mjs` poll test (**unrun**); client side: unit + browser S8 |
 | C12 | `config/rating` read signed out; list, write, delete | `get` allowed; everything else refused | `tests/rules.test.mjs` (**unrun**), browser S9 |
+| C15 | `typing/everyone/who/<uid>.at` stamped hours in the future by a member | no "is typing…" (stamps more than 10 s ahead are ignored); the rules only require `is timestamp` | browser S10 (V; fails on the old code) |
+| C16 | A delete the rules refuse (tombstone refused) | message intact, toast "Delete failed", **no** `deletionLog` entry (one atomic batch) | browser S10 (V; fails on the old code) |
 | C10 | Hostile profile (`displayName`, `status`, `bio`, `skill`, `hobby`, `mood`, `nameFont`, `nameColor`, `photo`, `gameLinks`, `theme`) and hostile #everyone message (`text`, `rich`, `file`, `q`) | rendered inert, no request to the attacker host, no CSP violation | browser suite S6 (V, Chromium, stubbed Firebase) |
 | C9 | `publicKey` = `{}`, wrong curve, with `d`, with huge strings | "Invalid encryption key" flag; no send |
-| C10 | `wrapped` blob with `iters: 2e9` | refused before any PBKDF2 work (unit-tested) |
-| C11 | A 300-message window of 5 000-char messages | scrolls, renders < 2 s on a mid phone |
+| C13 | `wrapped` blob with `iters: 2e9` | refused before any PBKDF2 work (unit-tested) |
+| C14 | A 300-message window of 5 000-char messages | scrolls, renders < 2 s on a mid phone |
 
 ### D. Cryptography and keys
 `npm test` (26 tests) plus manual:
@@ -142,3 +154,16 @@ Release when: all emulator tests pass; probe shows **0 FAIL** on the dummy proje
 
 ## 5. What this plan cannot show
 A clean run proves the listed behaviours, not "100 % secure". Not covered: a compromised device or browser extension, a compromised Cloudflare/GitHub account, a malicious future change to the Firebase SDK, side channels, a user who chooses a weak password, and people simply showing messages to others.
+
+### F. Page versus rules (static cross-check, no emulator)
+`tools/rules-shape.mjs` runs at the end of `npm run test:browser`. The stand-in logs every document the page writes or reads; the tool checks that log against `firestore.rules` read as text.
+
+| ID | What it catches | Result on this build |
+|---|---|---|
+| F1 | a write or read where no rule matches, or the rule is `if false` | none among 86 writes / 196 reads |
+| F2 | a written or changed key that is not in the rule's `hasOnly` list | none |
+| F3 | a key from the rule's `hasAll` list missing on create | none |
+| F4 | a field the rule compares with `== request.time` written with the client clock | none |
+| F5 | a value that breaks a top-level `matches(..)` or `in [..]` constraint | none |
+
+Limits: necessary conditions only. It does not evaluate rules, so membership claims, follow edges, sizes, nested values and `get()` lookups are not checked, and it only sees flows the browser scenarios exercise (not covered: DM reactions, DM pins, decline / withdraw of follow requests, notification updates). `tests/rules-shape.test.mjs` proves it fails on planted mismatches. It does not replace `npm run test:rules`.

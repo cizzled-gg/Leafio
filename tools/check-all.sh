@@ -11,8 +11,9 @@ echo "== 1. syntax of every module, script and test"
 for f in public/*.js create-user.js tools/*.mjs tools/smoke/*.mjs tests/*.mjs; do
   cp "$f" /tmp/_chk.mjs && node --check /tmp/_chk.mjs || { echo "SYNTAX FAIL $f"; fail=1; }
 done
+bash -n tools/setup-preview.sh || { echo "SYNTAX FAIL tools/setup-preview.sh"; fail=1; }
 echo "== 2. unit + end-to-end tests (no network)"
-node --test tests/crypto.test.mjs tests/safe.test.mjs tests/idle.test.mjs tests/theme.test.mjs || fail=1
+node --test tests/crypto.test.mjs tests/safe.test.mjs tests/idle.test.mjs tests/theme.test.mjs tests/rules-shape.test.mjs tests/probe.test.mjs tests/setup-preview.test.mjs || fail=1
 echo "== 3. undefined names + use-before-declaration (TypeScript checker; ONLY 'clipboardData' on window is expected)"
 TSC="${TSC:-$(command -v tsc || true)}"
 [ -z "$TSC" ] && [ -f node_modules/typescript/bin/tsc ] && TSC=node_modules/typescript/bin/tsc
@@ -29,7 +30,7 @@ fi
 echo "== 4. load-time smoke (stubbed Firebase + fake DOM)"
 node tools/smoke/run.mjs || fail=1
 SMOKE_USER=1 node tools/smoke/run.mjs || fail=1
-echo "== 5. real browser (Chromium via Playwright), shipped _headers sent with the CSP ENFORCING, in-memory Firebase stand-in; 7 scenarios"
+echo "== 5. real browser (Chromium via Playwright), shipped _headers sent with the CSP ENFORCING, in-memory Firebase stand-in; 11 scenarios + the page-vs-firestore.rules cross-check (tools/rules-shape.mjs)"
 if node -e "import('./tools/browser/harness.mjs').then(async m=>{const h=await m.open();await h.close()}).catch(()=>process.exit(1))" 2>/dev/null; then
   node tools/browser/e2e.mjs || fail=1
 else echo "SKIPPED: no Playwright/Chromium (npm i -D playwright && npx playwright install chromium)"; [ "${CI:-}" = "true" ] && fail=1; fi

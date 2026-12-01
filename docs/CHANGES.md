@@ -2,6 +2,53 @@
 
 Source of the findings: `qs_arch_review.md` (L-01 … L-17). Evidence labels: **V** = verified by running code in this review, **R** = fixed by reading and reasoning only (needs your browser/emulator run), **—** = cannot be fixed in this layer.
 
+## Mk 2.4.2: preview setup script (2026-12-01). STATUS: logic tested against a fake CLI; never run against real Firebase or Cloudflare
+
+The owner created a branch `experiment` and needs a second Firebase project for the preview. Added: `tools/setup-preview.sh <new-project-id>` (sign in, find or create project / web app / Firestore database, write the web config into `public/app.js`, publish `firestore.rules`, switch Email/Password on, then print what only the console can do and the git commands), `firebase.preview.json` (rules + `auth.providers.emailPassword`, used only by that script), and a new section *Test deployment first* in `docs/CLOUDFLARE.md` (order of operations, Cloudflare Git integration without a Codespace).
+
+| Safety property | Evidence |
+|---|---|
+| refuses the live project id (`free-chat-interface`), a malformed id, a missing id, and the `main` / `master` branch; no CLI call happens in those cases | **V** `tests/setup-preview.test.mjs` (each check was proved to fail by removing the check from the script) |
+| edits only the `firebaseConfig` block of `public/app.js`; refuses a CLI answer for another project | **V** same file |
+| safe to run twice (creates nothing the second time); a failed step stops it, it never prints "DONE" after a failure; a failed Email/Password switch is reported, not hidden | **V** same file |
+| the Firebase CLI accepts these commands and flags: `login --no-localhost`, `projects:create`, `apps:create/list/sdkconfig`, `firestore:databases:create ... --location`, `deploy --only firestore\|auth --config` | `apps:*`, `firestore:databases:create` and the `auth.providers.emailPassword` + `deploy --only auth` mechanism are **V from official docs**; `login --no-localhost`, `--config`, the `login:list` wording and the `apps:sdkconfig` output format are **RECALLED, VERIFY** (the script's parsing is tolerant, and every failing step prints the console alternative) |
+| turning sign-up off, the service-account key and the authorised domain | **not scriptable** from the documented CLI: printed as manual steps |
+
+Packaging (2026-12-01): the repository is now delivered as a **flat** zip (files at the zip root, no `Leafio-fixed/` folder) plus `push-to-github.sh`, which puts the tree on a branch of the owner's repo (never `main`/`master`, never a force push). `.gitattributes` was added so line endings stay LF on every machine. No code or rules changed.
+
+## Mk 2.4.1: robustness pass (2026-12-01). STATUS: Chromium-tested against a stand-in, probe tested against a mock; the Firestore rules are STILL not run in the emulator
+
+Scope: the robustness-test and patch items the handoff listed for the sandbox, plus what reading the code and rules turned up. No rules were changed (an unrun rules change adds risk; proposals are below). `npm run check` on the final build: 73 unit tests, 119 browser checks.
+
+| Item | Finding | Fix | Evidence |
+|---|---|---|---|
+| Delete (risk 3 in the handoff) | `deleteMessage` wrote the audit entry first and the tombstone second, as two writes. A refused tombstone left a `deletionLog` line for a delete that never happened | both writes are one `writeBatch`: both apply or neither | **V** browser S10: after a refused delete the old code leaves a second audit entry, the new code does not (the check fails on the old code) |
+| Typing indicator | the rules only require `at is timestamp` and the client wrote its own clock, so one member writing a stamp hours ahead made \"X is typing…\" show for everyone until the stamp passed | stamps more than 10 s ahead are ignored (`TYPING_SKEW`) | **V** browser S10 (fails on the old code). Rules untouched: see proposals |
+| New: `tools/rules-shape.mjs` | the browser suite runs against a stand-in with no rules, so a page that writes a key the rules do not list, omits a required one, sends the client clock where the rules demand server time, or reads a collection the rules deny passes every browser check and fails only on Firebase | the stand-in logs every write and read; at the end of the browser suite the log is checked against `firestore.rules` read as text (NECESSARY conditions only: a matching, non-denied rule; written keys inside the rule's `hasOnly` list; `hasAll` keys present on create; `== request.time` fields written with `serverTimestamp()`; top-level `matches` / `in [..]` constraints) | **V** 10 unit tests with planted mismatches; a planted bug in `app.js` (extra key + client clock on `deletionLog`) fails the browser suite. On the current code: 86 writes and 196 reads, 0 problems. **Not** a rules evaluation: membership claims, follow edges, sizes and nested values are not checked |
+| Probe: denials for the wrong reason | D4, D5, D7, D11, D12, D15, D17 sent a client timestamp (D5 sent none, and an extra `title` key), which the rules refuse anyway, so they would have "passed" even if the property they test (forged uid, over-size text, `javascript:` URL, extra key, forged reaction/presence) were allowed | those checks now send real server time (`documents:commit` + `REQUEST_TIME`), and a **positive control** (D0d: a valid write is accepted) must pass first, otherwise the write checks stop with INCONCLUSIVE instead of passing | **V** against the mock (`tests/probe.test.mjs`: secure server → all PASS; leaky server → 19 FAIL; refused control → no attack check runs). The REST field names (`updateMask`, `updateTransforms`, `setToServerValue: REQUEST_TIME`) are **V** from Google's reference. Whether the real rules accept a `REQUEST_TIME` transform as `== request.time` is **UNK** until you run it: D0d will say |
+| Probe: new checks | nothing tested the Mk 2.3 / 2.4 surface | D19 non-moderator pinning, D20/D20a `profilePrivate` without a mutual follow (+ own-read control), D21/D22 theme with CSS or an unlisted preset, D23c/D23a/D23 own-message edit controls and a skipped revision, D24 editing someone else's message, D25 tombstones its own probe message (the one stub it leaves behind) | **V** against the mock only. `--no-key-scope` skips the Google API-key checks |
+| Browser suite | no check for delete, typing, follow / accept / unfollow, reactions, stars, Appear offline, rename, availability | S10 (delete, typing), S11 (all of the others); the stand-in is now atomic for batches and can refuse a write (`__FB.deny`) | **V** (Chromium, stand-in) |
+| Docs | robustness plan had duplicate IDs (two C10, two C11) and no rows for edit, pins, profilePrivate, themes, presence | renumbered; rows added; test counts updated | — |
+
+**Label reconciliation.** In the tables below, **R (UI)** has been upgraded to **V (Chromium, stand-in)** where a browser scenario now exercises it; every **R (rules)** stays R, because the rules have never run in the emulator.
+
+| Feature | Now verified in Chromium by | Still not covered by any automated check |
+|---|---|---|
+| Edit own message | S1 (#everyone), S2 (DM v3, wrong revision fails authentication) | rollback warning for a lower revision |
+| Pins | S3 (moderator pins in #everyone), S4 (no pin button for members) | DM pins |
+| Stars, Reply | S3 (reply stores id + author only), S11 (star stored in `userState`) | the \"★ Starred\" list |
+| Mood / skill / hobby | S6 (rendering of hostile values), cross-check of the profile write | the mood buttons themselves |
+| Availability, private links | S11 (written to `profilePrivate`, not the public profile) | display converted to the viewer's time zone |
+| Themes, owner background | S3, S9 | — |
+| Presence, Appear offline | S11 (setting stored) | heartbeat timing, last-seen display |
+| Follow, accept, unfollow, notifications | S11 (documents written, notification carries kind + sender only) | notification list UI, decline, withdraw |
+| Reactions | S11 (#everyone, toggled on and off) | DM reactions |
+| Delete, typing indicator | S10 | — |
+| Polls, login rating | S8, S9 | closing a poll by time |
+| Idle sign-out | 6 unit tests with an injected clock | the real timer in a browser |
+
+**Rules proposals (NOT applied, need the emulator).** (1) `typing`: require `at == request.time`, which also needs the page to write `serverTimestamp()` instead of `Timestamp.fromMillis(now)`; today the client clock is used and the page-side guard above is the only protection. (2) List fields hold unvalidated elements: `users.gameLinks` and `profilePrivate.links` (≤ 12) and `dms.pins` (≤ 5), `rooms/everyone.pins` (≤ 10) cap only the count, so one member can make their own `users` document close to the 1 MiB document limit, and every client streams all `users` documents. Rules cannot loop; the fix is per-index checks written out, as `pollOk` does. Neither is applied here.
+
 ## Mk 2.4: polls, login-screen rating, owner's thread background. STATUS: Chromium-tested against a stand-in; the new RULES are unrun
 
 Built on conservative assumptions (the owner never answered the design questions, see `HANDOFF_NEXT_THREAD.md` §7). Each is easy to change.
@@ -134,7 +181,7 @@ Fix (defence in depth, both needed):
 ## What was NOT run
 
 - **Firestore rules in the emulator.** `tests/rules.test.mjs` is written but could not be executed in this review (no network, no Firebase tooling). Run `npm install && npm run test:rules` first; expect possible small fixes. Two constructs deserve a look if a test fails: string comparison `participants[0] < participants[1]`, and `roomId.split('_')`.
-- **The page in a browser.** `app.js` passes a type check (no undefined names), loads under a stubbed Firebase and DOM, and its pure modules have 26 passing tests. The full UI flows have not been clicked through: use the checklist below.
+- **The page in a browser.** (Updated for Mk 2.4.1.) `app.js` passes a type check, loads under a stubbed Firebase and DOM, and the real page runs in Chromium against an in-memory Firebase stand-in (119 checks). Firefox and Safari, a real device, and the real Firebase SDK have not been used: use the checklist below.
 - **CSP.** Ships as `Content-Security-Policy-Report-Only`. Enforce it only after the console is clean.
 
 ## Browser checklist (on the Cloudflare preview URL, with test accounts)

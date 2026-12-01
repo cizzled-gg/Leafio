@@ -43,6 +43,7 @@ const MOODS          = ['😄','😌','😐','😔','😤'];
 const MOOD_NAMES     = {'😄':'Happy','😌':'Calm','😐':'Neutral','😔':'Sad','😤':'Frustrated'};
 const TYPING_THROTTLE= 4000;
 const TYPING_TTL     = 7000;
+const TYPING_SKEW    = 10000;   // tolerated clock difference; a typing stamp further in the future is ignored (a hostile member could otherwise pin "is typing…" for hours)
 const MSG_WINDOW     = 300;     // messages loaded per room
 const AVATAR_PX      = 96;
 
@@ -1307,15 +1308,18 @@ async function deleteMessage(m){
   if(!confirm('Delete this message for everyone?\n\nIt will show as "This message was deleted". Other members will not be able to see that it was you.')) return;
   const base = S.room.type==='everyone' ? ['rooms','everyone','messages'] : ['dms',S.room.id,'messages'];
   try{
-    // write-only audit entry: readable by the project owner in the console, by nobody in the app
-    await addDoc(collection(db,'deletionLog'), {
+    // write-only audit entry (readable by the project owner in the console, by nobody in the app) AND the tombstone,
+    // in ONE batch: both are applied or neither is, so a refused tombstone can never leave a log line for a delete that did not happen
+    const b=writeBatch(db);
+    b.set(doc(collection(db,'deletionLog')), {
       by:S.uid, room:S.room.id, msgId:m.id, at:serverTimestamp()
     });
-    await updateDoc(doc(db,...base,m.id), {
+    b.update(doc(db,...base,m.id), {
       deleted:true, text:deleteField(), ct:deleteField(), iv:deleteField(),
       rich:deleteField(), file:deleteField(), uid:deleteField(), v:deleteField(),
       rev:deleteField(), editedAt:deleteField()
     });
+    await b.commit();
     logLocal('message','Deleted a message in '+(S.room.type==='everyone'?'#everyone':'a DM'));
   }catch(e){ toast('Delete failed: '+e.code,'bad'); }
 }
@@ -1334,7 +1338,7 @@ function paintTyping(){
   // must run on a timer too: when someone STOPS typing no new snapshot
   // arrives, so a snapshot-only repaint would leave "is typing…" stuck.
   const live = Object.entries(_typingData)
-    .filter(([u,t])=> u!==S.uid && (nowMs()-tsMs(t))<TYPING_TTL)
+    .filter(([u,t])=>{ const age=nowMs()-tsMs(t); return u!==S.uid && age>-TYPING_SKEW && age<TYPING_TTL; })
     .map(([u])=>shownName(u));
   const host=$('#typing');
   host.innerHTML='';

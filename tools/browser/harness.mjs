@@ -7,6 +7,8 @@ function loadPlaywright() {
     try { return req(c); } catch {} }
   throw new Error('playwright not found: npm i -D playwright (or set PLAYWRIGHT_PATH)');
 }
+// Everything the pages wrote/read through the stand-in, collected as each page closes (tools/rules-shape.mjs checks it against firestore.rules).
+export const allWrites = [], allReads = [];
 export async function open({ accounts = {}, store = {}, user = null, viewport = { width: 1280, height: 800 } } = {}) {
   const { chromium } = loadPlaywright();
   const { srv, port } = await serve();
@@ -34,5 +36,7 @@ export async function open({ accounts = {}, store = {}, user = null, viewport = 
     const S = globalThis.__FB = globalThis.__FB || {}; S.accounts = accounts; S.store = new Map(Object.entries(store));
     if (user) S.__bootUser = user;
   }, { accounts, store, user });
-  return { page, ctx, browser, problems, url: `http://127.0.0.1:${port}/`, close: async () => { await browser.close(); srv.close(); } };
+  return { page, ctx, browser, problems, url: `http://127.0.0.1:${port}/`, close: async () => {
+    try { const w = await page.evaluate(() => ({ w: (globalThis.__FB && globalThis.__FB.writes) || [], r: (globalThis.__FB && globalThis.__FB.reads) || [] })); allWrites.push(...w.w); allReads.push(...w.r); } catch {}
+    await browser.close(); srv.close(); } };
 }

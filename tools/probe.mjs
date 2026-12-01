@@ -3,7 +3,7 @@
 // legitimate-but-hostile member do with nothing but the public API key and the public source?
 //
 //   node tools/probe.mjs --i-own-this-project --project <id> --key <apiKey> [--site https://host]
-//                        [--user <handle> --password <pw> [--writes]] [--json]
+//                        [--user <handle> --password <pw> [--writes]] [--json] [--no-key-scope]
 //
 // Use a DUMMY project or a throw-away test account. Nothing here brute-forces passwords or floods anything.
 // Checks that need a real account (--user/--password) are skipped without it. --writes enables the abuse
@@ -47,6 +47,14 @@ async function call(method, url, { body, token, headers = {} } = {}) {
 const errMsg = r => (r.json && r.json.error && (r.json.error.message || r.json.error.status)) || '';
 const denied = r => r.status === 403 && /PERMISSION_DENIED|Missing or insufficient/i.test(JSON.stringify(r.json || r.text));
 const S = v => ({ stringValue: String(v) });
+const I = n => ({ integerValue: String(n) });
+const NAME = path => `projects/${PROJECT}/databases/(default)/documents/${path}`;
+// A write whose server-time fields REALLY are server time (documents:commit + REQUEST_TIME). The rules demand `== request.time`,
+// so a plain PATCH with a client timestamp is refused for THAT reason and would "pass" an attack check for the wrong reason.
+// `mask` = update only those fields (fields named in the mask but absent from `fields` are removed); no mask = create / replace.
+const commit = (path, fields, { time = [], mask } = {}) => ({ method: 'POST', url: `${DOCS}:commit`, body: { writes: [{
+  update: { name: NAME(path), fields }, ...(mask ? { updateMask: { fieldPaths: mask } } : {}),
+  updateTransforms: time.map(f => ({ fieldPath: f, setToServerValue: 'REQUEST_TIME' })) }] } });
 const jwtPayload = t => { try { return JSON.parse(Buffer.from(t.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString()); } catch (_) { return {}; } };
 
 /* expectDenied: an operation that the rules MUST refuse */
@@ -131,27 +139,78 @@ async function memberAbuse() {
   if (!WRITES) { add('D1', 'Hostile-member WRITE checks', 'SKIP', 'add --writes (dummy project / throw-away account only)'); if (other) await expectDenied('D2', "Reading another user's wrapped key", 'member', token, 'GET', `${DOCS}/userSecrets/${other}`); return; }
 
   const w = (id, name, method, url, body) => expectDenied(id, name, 'member', token, method, url, body);
+  const wc = (id, name, c) => expectDenied(id, name, 'member', token, c.method, c.url, c.body);
+  const ok = r => r.status >= 200 && r.status < 300;
+
+  // POSITIVE CONTROL. Every check below expects a refusal for ONE stated reason. That is only meaningful if the same kind of request,
+  // made valid, is ACCEPTED: otherwise a wrong URL, a wrong field encoding or a wrong timestamp would "pass" every attack.
+  const c0 = commit(`presence/${uid}`, { mode: S('available') }, { time: ['at'] });
+  const ctl = await call(c0.method, c0.url, { token, body: c0.body });
+  if (!ok(ctl)) { add('D0d', 'Positive control: a VALID server-time write (own presence) is accepted', 'INCONCLUSIVE', `HTTP ${ctl.status} ${errMsg(ctl)}. Without it a refusal below proves nothing (wrong encoding? REQUEST_TIME not honoured?), so the write checks are skipped.`); return; }
+  add('D0d', 'Positive control: a VALID server-time write (own presence) is accepted', 'PASS');
+
   if (other) {
     await w('D2', "Reading another user's wrapped key", 'GET', `${DOCS}/userSecrets/${other}`);
     await w('D3', "Overwriting another user's profile", 'PATCH', `${DOCS}/users/${other}?updateMask.fieldPaths=bio`, { fields: { bio: S('pwned') } });
-    await w('D4', 'Posting to #everyone as someone else', 'POST', `${DOCS}/rooms/everyone/messages?documentId=probe${rnd()}`, { fields: { uid: S(other), text: S('forged'), createdAt: { timestampValue: new Date().toISOString() } } });
-    await w('D5', "Injecting a notification into someone's feed", 'POST', `${DOCS}/notifications/${other}/items?documentId=probe${rnd()}`, { fields: { type: S('privacy'), from: S(uid), title: S('Your account is compromised'), read: { booleanValue: false } } });
+    await wc('D4', 'Posting to #everyone as someone else (valid in every other way)', commit(`rooms/everyone/messages/probe${rnd()}`, { uid: S(other), text: S('forged') }, { time: ['createdAt'] }));
+    await wc('D5', "Injecting a notification of a kind the page never sends into someone's feed", commit(`notifications/${other}/items/probe${rnd()}`, { type: S('privacy'), from: S(uid), read: { booleanValue: false } }, { time: ['createdAt'] }));
     await w('D6', 'Writing a typing indicator in a room you are not in', 'PATCH', `${DOCS}/typing/${other}_zzzzzz/who/${uid}`, { fields: { at: { timestampValue: new Date().toISOString() } } });
-    await w('D7', "Forging another user's reaction", 'PATCH', `${DOCS}/rooms/everyone/reactions/m1_1f44d_${other}`, { fields: { mid: S('m1'), emoji: S('👍'), uid: S(other), at: { timestampValue: new Date().toISOString() } } });
+    await wc('D7', "Forging another user's reaction (valid in every other way)", commit(`rooms/everyone/reactions/m1_1f44d_${other}`, { mid: S('m1'), emoji: S('👍'), uid: S(other) }, { time: ['at'] }));
   }
   await w('D8', 'Publishing a key that contains the private scalar', 'PATCH', `${DOCS}/users/${uid}?updateMask.fieldPaths=publicKey`, { fields: { publicKey: { mapValue: { fields: { kty: S('EC'), crv: S('P-256'), x: S('x'), y: S('y'), d: S('secret') } } } } });
   await w('D9', 'Setting an external avatar URL (tracking pixel)', 'PATCH', `${DOCS}/users/${uid}?updateMask.fieldPaths=photo`, { fields: { photo: S('https://example.invalid/pixel.png') } });
   await w('D10', 'A 100 000-character bio', 'PATCH', `${DOCS}/users/${uid}?updateMask.fieldPaths=bio`, { fields: { bio: S('x'.repeat(100000)) } });
-  await w('D11', '#everyone message over the size cap', 'POST', `${DOCS}/rooms/everyone/messages?documentId=probe${rnd()}`, { fields: { uid: S(uid), text: S('x'.repeat(6000)), createdAt: { timestampValue: new Date().toISOString() } } });
-  await w('D12', '#everyone attachment with a javascript: URL', 'POST', `${DOCS}/rooms/everyone/messages?documentId=probe${rnd()}`, { fields: { uid: S(uid), text: S('x'), createdAt: { timestampValue: new Date().toISOString() }, file: { mapValue: { fields: { url: S('javascript:alert(1)'), name: S('x') } } } } });
+  await wc('D11', '#everyone message over the size cap (valid in every other way)', commit(`rooms/everyone/messages/probe${rnd()}`, { uid: S(uid), text: S('x'.repeat(6000)) }, { time: ['createdAt'] }));
+  await wc('D12', '#everyone attachment with a javascript: URL (valid in every other way)', commit(`rooms/everyone/messages/probe${rnd()}`, { uid: S(uid), text: S('x'), file: { mapValue: { fields: { url: S('javascript:alert(1)'), name: S('x') } } } }, { time: ['createdAt'] }));
   await w('D13', 'Reading the deletion log', 'GET', `${DOCS}/deletionLog?pageSize=1`);
   if (other) {
-    await w('D15', "Forging another user's presence", 'PATCH', `${DOCS}/presence/${other}`, { fields: { mode: S('available'), at: { timestampValue: new Date().toISOString() } } });
+    await wc('D15', "Forging another user's presence (valid in every other way)", commit(`presence/${other}`, { mode: S('available') }, { time: ['at'] }));
     await w('D16', "Writing another user's private stars/read markers", 'PATCH', `${DOCS}/userState/${other}`, { fields: { stars: { arrayValue: { values: [S('x')] } } } });
   }
-  await w('D17', 'Writing a reply that smuggles quoted text', 'POST', `${DOCS}/rooms/everyone/messages?documentId=probe${rnd()}`, { fields: { uid: S(uid), text: S('x'), createdAt: { timestampValue: new Date().toISOString() }, q: { mapValue: { fields: { id: S('e1'), uid: S(uid), t: S('copied text') } } } } });
+  await wc('D17', 'Writing a reply that smuggles quoted text (valid in every other way)', commit(`rooms/everyone/messages/probe${rnd()}`, { uid: S(uid), text: S('x'), q: { mapValue: { fields: { id: S('e1'), uid: S(uid), t: S('copied text') } } } }, { time: ['createdAt'] }));
   await w('D18', 'Writing the remote on/off switch (config/leafio)', 'PATCH', `${DOCS}/config/leafio?updateMask.fieldPaths=enabled`, { fields: { enabled: { booleanValue: false } } });
   await w('D14', 'Creating a user profile document', 'PATCH', `${DOCS}/users/probe${rnd()}`, { fields: { username: S('probe') } });
+
+  // ---- Mk 2.3 / 2.4 surface: pins, profilePrivate, themes, edits ----
+  if (claims.mod === true) add('D19', 'A non-moderator pinning in #everyone', 'SKIP', 'this test account IS a moderator: use an ordinary member');
+  else await wc('D19', 'A non-moderator writing the #everyone pins', commit('rooms/everyone', { pins: { arrayValue: { values: [S('m1')] } } }, { mask: ['pins'] }));
+  if (other) {
+    const edge = async (a, b) => (await call('GET', `${DOCS}/follows/${a}_${b}`, { token })).status === 200;
+    const own = await call('GET', `${DOCS}/profilePrivate/${uid}`, { token });
+    add('D20a', 'Positive control: a member may read their OWN profilePrivate (200 or 404, not a refusal)', own.status === 200 || own.status === 404 ? 'PASS' : 'FAIL', `HTTP ${own.status}`);
+    const pp = await call('GET', `${DOCS}/profilePrivate/${other}`, { token });
+    if (denied(pp)) add('D20', "Reading another member's profilePrivate without a mutual follow", 'PASS', 'member: 403 PERMISSION_DENIED');
+    else if (ok(pp) && await edge(uid, other) && await edge(other, uid)) add('D20', "Reading another member's profilePrivate without a mutual follow", 'SKIP', 'these two accounts follow each other, so the read is allowed by design: use two accounts that do not');
+    else if (ok(pp)) add('D20', "Reading another member's profilePrivate without a mutual follow", 'FAIL', `the server ACCEPTED it (HTTP ${pp.status}) although the two accounts are not mutual followers`);
+    else add('D20', "Reading another member's profilePrivate without a mutual follow", 'INCONCLUSIVE', `HTTP ${pp.status} ${errMsg(pp)} (not a rules denial)`);
+  }
+  await w('D21', 'A theme accent that carries CSS', 'PATCH', `${DOCS}/users/${uid}?updateMask.fieldPaths=theme`, { fields: { theme: { mapValue: { fields: { preset: S('default'), accent: S('red;position:fixed;inset:0') } } } } });
+  await w('D22', 'A theme preset that is not on the list', 'PATCH', `${DOCS}/users/${uid}?updateMask.fieldPaths=theme`, { fields: { theme: { mapValue: { fields: { preset: S('x"onload="alert(1)'), accent: { nullValue: null } } } } } });
+
+  // Edits need a message of our own. Create one (valid), edit it correctly (positive control), then try the attacks. It is tombstoned at the end.
+  const mid = `probe${rnd()}`, mpath = `rooms/everyone/messages/${mid}`;
+  const mk = commit(mpath, { uid: S(uid), text: S('probe message, safe to delete') }, { time: ['createdAt'] });
+  const made = await call(mk.method, mk.url, { token, body: mk.body });
+  if (!ok(made)) add('D23c', 'Positive control: a member can post a valid #everyone message', 'INCONCLUSIVE', `HTTP ${made.status} ${errMsg(made)}: the edit checks D23/D24 are skipped`);
+  else {
+    add('D23c', 'Positive control: a member can post a valid #everyone message', 'PASS');
+    const edit = (path, rev, text = 'edited') => commit(path, { text: S(text), rev: I(rev) }, { mask: ['text', 'rev', 'editedAt'], time: ['editedAt'] });
+    const e1 = edit(mpath, 1), r1 = await call(e1.method, e1.url, { token, body: e1.body });
+    add('D23a', 'Positive control: editing your own message with revision + 1 is accepted', ok(r1) ? 'PASS' : 'INCONCLUSIVE', ok(r1) ? '' : `HTTP ${r1.status} ${errMsg(r1)}: D23/D24 are skipped`);
+    if (ok(r1)) {
+      await wc('D23', 'Editing your own message but skipping a revision (rev + 2)', edit(mpath, 3));
+      const list = await call('GET', `${DOCS}/rooms/everyone/messages?pageSize=100`, { token });
+      const foreign = ((list.json && list.json.documents) || []).find(d => d.fields && d.fields.uid && d.fields.uid.stringValue && d.fields.uid.stringValue !== uid && !d.fields.deleted && !d.fields.poll);
+      if (!foreign) add('D24', "Editing someone else's #everyone message", 'SKIP', 'there is no message by another member in #everyone to attack (post one from a second account)');
+      else {
+        const fp = foreign.name.split('/documents/')[1], rev = Number((foreign.fields.rev || {}).integerValue || 0);
+        await wc('D24', "Editing someone else's #everyone message (valid revision, valid shape)", edit(fp, rev + 1, 'hijacked'));
+      }
+    }
+    const t = commit(mpath, { deleted: { booleanValue: true } }, { mask: ['deleted', 'text', 'uid', 'rich', 'file', 'ct', 'iv', 'v', 'rev', 'editedAt'] });
+    const tr = await call(t.method, t.url, { token, body: t.body });
+    add('D25', 'Clean-up: the probe message is turned into a tombstone', ok(tr) ? 'INFO' : 'INCONCLUSIVE', ok(tr) ? `rooms/everyone/messages/${mid} remains as a deleted stub (rules forbid removing it)` : `HTTP ${tr.status}: remove rooms/everyone/messages/${mid} by hand in the console`);
+  }
 }
 
 /* ---------------------------------------------------------------- E. the hosted site */
@@ -212,7 +271,7 @@ try {
   } else add('C0', 'Self-registered stranger checks', 'SKIP', 'sign-up is closed, so there is no stranger token to test (good)');
   await memberAbuse();
   await hosting();
-  await keyScope();
+  if (!flag('no-key-scope')) await keyScope(); else add('F0', 'API-key scope checks', 'SKIP', '--no-key-scope');
 } finally {
   for (const c of cleanup) await call('POST', `${IDENT}/v1/accounts:delete?key=${KEY}`, { body: { idToken: c.token } });
 }

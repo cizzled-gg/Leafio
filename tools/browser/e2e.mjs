@@ -1,6 +1,6 @@
 // Real-browser scenarios against the in-memory Firebase stub. Rules are NOT exercised here (see tests/rules.test.mjs).
 //   node tools/browser/e2e.mjs            # run all; exits 1 on any failure; screenshots in $SHOTS (default /tmp/leafio-shots)
-import { open } from './harness.mjs'; import { mkdirSync } from 'node:fs';
+import { open, allWrites, allReads } from './harness.mjs'; import { checkRules } from '../rules-shape.mjs'; import { readFileSync, writeFileSync } from 'node:fs'; import { mkdirSync } from 'node:fs';
 import { generateIdentity, deriveDmKeys, encryptDmV2, decryptDm, fingerprintJwk } from '../../public/leafio-crypto.js';
 const SHOTS = process.env.SHOTS || '/tmp/leafio-shots'; mkdirSync(SHOTS, { recursive: true });
 const results = []; const check = (name, ok, extra = '') => { results.push({ name, ok }); console.log((ok ? 'PASS ' : 'FAIL ') + name + (ok ? '' : '  ' + extra)); };
@@ -363,5 +363,101 @@ const h10 = await open({ accounts, store: seed() });                    // no ra
   await h10.close();
 }
 
+// ---------- scenario 10: delete is atomic (tombstone + audit entry, or neither); a future typing stamp cannot pin "is typing" ----------
+{
+  const now = Date.now();
+  const h = await open({ accounts, store: { ...seed(),
+    'rooms/everyone/messages/m1': { uid: 'uidA', createdAt: now - 9000, text: 'delete me' },
+    'rooms/everyone/messages/m2': { uid: 'uidA', createdAt: now - 8000, text: 'refused delete' },
+    'typing/everyone/who/uidB': { at: now + 6 * 3600 * 1000 } } }); const P = h.page;      // a hostile member stamps "typing" six hours ahead
+  const S = () => P.evaluate(() => Object.fromEntries(globalThis.__FB.store));
+  const logs = st => Object.entries(st).filter(([k]) => k.startsWith('deletionLog/'));
+  try {
+    await login(h, 'alice', 'pw-alice');
+    check('S10 a typing stamp hours in the future does not show "is typing"', !(await P.innerText('#typing')).includes('typing'), await P.innerText('#typing'));
+    await P.evaluate(t => globalThis.__FB.put('typing/everyone/who/uidB', { at: t }), Date.now()); await P.waitForTimeout(300);
+    check('S10 a current typing stamp does show it (control)', (await P.innerText('#typing')).includes('typing'), await P.innerText('#typing'));
+    P.on('dialog', d => d.accept());
+    await P.hover('#msgs >> text=delete me'); await P.click('#msgs button[title="Delete for everyone"]'); await P.waitForTimeout(500);
+    let st = await S(); const m1 = st['rooms/everyone/messages/m1'] || {};
+    check('S10 delete turns the message into a tombstone (no text, no uid)', m1.deleted === true && !('text' in m1) && !('uid' in m1), JSON.stringify(m1));
+    const l1 = logs(st);
+    check('S10 delete wrote exactly one audit entry (by, room, msgId, at)', l1.length === 1 && l1[0][1].by === 'uidA' && l1[0][1].room === 'everyone' && l1[0][1].msgId === 'm1' && typeof l1[0][1].at === 'number', JSON.stringify(l1));
+    check('S10 the tombstone is shown to readers', (await P.innerText('#msgs')).includes('This message was deleted'));
+    await P.evaluate(() => { globalThis.__FB.deny = p => p === 'rooms/everyone/messages/m2'; });      // the rules refuse this tombstone
+    await P.hover('#msgs >> text=refused delete'); await P.click('#msgs button[title="Delete for everyone"]'); await P.waitForTimeout(500);
+    st = await S(); const m2 = st['rooms/everyone/messages/m2'] || {};
+    check('S10 a refused delete leaves the message intact', m2.text === 'refused delete' && m2.uid === 'uidA' && !m2.deleted, JSON.stringify(m2));
+    check('S10 a refused delete leaves NO audit entry (log and tombstone are one atomic batch)', logs(st).length === 1, JSON.stringify(logs(st)));
+    check('S10 the user is told the delete failed', (await P.innerText('#toasts')).includes('Delete failed'), await P.innerText('#toasts'));
+  } catch (e) { check('S10 scenario completed', false, e.message.split('\n')[0]); await P.screenshot({ path: SHOTS + '/s10-error.png' }).catch(() => {}); }
+  check('S10 no page errors / console errors / CSP violations', h.problems.length === 0, h.problems.join(' || '));
+  await h.close();
+}
+
+// ---------- scenario 11: the flows the other scenarios never write (follow, accept, unfollow, reactions, stars, appear-offline, rename + availability) ----------
+// Mostly here so that tools/rules-shape.mjs sees these writes; the checks assert what the page wrote, not what Firebase would accept.
+{
+  const now = Date.now();
+  const h = await open({ accounts, store: { ...seed(),
+    'users/uidC': { displayName: 'Cara', username: 'cara' }, 'users/uidD': { displayName: 'Dan', username: 'dan' },
+    'followRequests/uidB_uidA': { from: 'uidB', to: 'uidA', createdAt: now - 5000 },
+    'follows/uidA_uidC': { from: 'uidA', to: 'uidC', createdAt: now - 9000 },
+    'rooms/everyone/messages/m1': { uid: 'uidD', createdAt: now - 9000, text: 'first message' },
+    'rooms/everyone/messages/m2': { uid: 'uidC', createdAt: now - 8000, text: 'second message' } } }); const P = h.page;
+  const S = () => P.evaluate(() => Object.fromEntries(globalThis.__FB.store));
+  const keys = (st, re) => Object.keys(st).filter(k => re.test(k));
+  try {
+    await login(h, 'alice', 'pw-alice'); P.on('dialog', d => d.accept());
+    // reaction on, reaction off
+    for (const expectOn of [true, false]) {
+      await P.hover('#msgs >> text=first message'); await P.click('#msgs .m:has-text("first message") button[title="React"]');
+      await P.click('#emoji button >> nth=0'); await P.waitForTimeout(400);
+      check('S11 reaction toggled ' + (expectOn ? 'on' : 'off') + ' (document id ends with my uid)', keys(await S(), /^rooms\/everyone\/reactions\/m1_[0-9a-f-]+_uidA$/).length === (expectOn ? 1 : 0));
+    }
+    // star
+    await P.hover('#msgs >> text=first message'); await P.click('#msgs .m:has-text("first message") button[title^="Star"]'); await P.waitForTimeout(400);
+    check('S11 star is kept in my private userState', ((await S())['userState/uidA'] || {}).stars?.includes('everyone|m1'), JSON.stringify((await S())['userState/uidA']));
+    // follow request from a profile
+    await P.click('#msgs .who:text-is("Dan")'); await P.waitForSelector('#sheetHost .sheet', { timeout: 4000 });
+    await P.click('#sheetHost button:text-is("Follow")'); await P.waitForTimeout(500);
+    let st = await S();
+    check('S11 follow request written with id "<me>_<them>"', !!st['followRequests/uidA_uidD'] && st['followRequests/uidA_uidD'].from === 'uidA' && st['followRequests/uidA_uidD'].to === 'uidD');
+    const nD = keys(st, /^notifications\/uidD\/items\//).map(k => st[k]);
+    check('S11 the request notified the target with a kind and the sender only', nD.length === 1 && nD[0].type === 'follow-request' && nD[0].from === 'uidA' && nD[0].read === false && Object.keys(nD[0]).sort().join() === 'createdAt,from,read,type', JSON.stringify(nD));
+    await P.keyboard.press('Escape'); await P.waitForTimeout(300);
+    // accept an incoming request
+    await P.click('#btnReq'); await P.click('#sheetHost button:text-is("Accept")'); await P.waitForTimeout(600);
+    st = await S();
+    check('S11 accept creates the follow edge and removes the request', !!st['follows/uidB_uidA'] && st['follows/uidB_uidA'].to === 'uidA' && !st['followRequests/uidB_uidA']);
+    check('S11 accept notifies the requester ("follow-accepted")', keys(st, /^notifications\/uidB\/items\//).some(k => st[k].type === 'follow-accepted'));
+    // unfollow
+    await P.keyboard.press('Escape'); await P.waitForTimeout(300);
+    await P.click('#msgs .who:text-is("Cara")'); await P.waitForSelector('#sheetHost .sheet', { timeout: 4000 });
+    await P.click('#sheetHost button:has-text("unfollow")'); await P.waitForTimeout(500);
+    check('S11 unfollow deletes my edge', !(await S())['follows/uidA_uidC']);
+    await P.keyboard.press('Escape'); await P.waitForTimeout(300);
+    // settings: appear offline, then rename + availability + profile fields in one save
+    await P.click('#btnSettings'); await P.waitForSelector('#stInvisible', { timeout: 4000 });
+    await P.check('#stInvisible'); await P.waitForTimeout(400);
+    check('S11 "Appear offline" is stored in my private userState', ((await S())['userState/uidA'] || {}).invisible === true);
+    await P.fill('#stHandle', 'alice2'); await P.fill('#stSkill', 'chess'); await P.fill('#stAvFrom', '18:00'); await P.fill('#stAvTo', '20:30');
+    await P.click('#sheetHost button:text-is("Save profile")'); await P.waitForTimeout(900);
+    st = await S();
+    check('S11 rename claims the new handle and releases the old one in one batch', !!st['usernames/alice2'] && st['usernames/alice2'].uid === 'uidA' && !st['usernames/alice'] && st['users/uidA'].username === 'alice2', JSON.stringify(st['usernames/alice2']) + ' ' + (st['users/uidA'] || {}).username);
+    check('S11 availability is written to the private record, not the public profile', !!(st['profilePrivate/uidA'] || {}).avail && st['profilePrivate/uidA'].avail.from === '18:00' && !('avail' in (st['users/uidA'] || {})), JSON.stringify(st['profilePrivate/uidA']));
+  } catch (e) { check('S11 scenario completed', false, e.message.split('\n')[0]); await P.screenshot({ path: SHOTS + '/s11-error.png' }).catch(() => {}); }
+  check('S11 no page errors / console errors / CSP violations', h.problems.length === 0, h.problems.join(' || '));
+  await h.close();
+}
+
+// ---------- rules cross-check: everything the pages wrote or read above, against firestore.rules (necessary conditions only, see tools/rules-shape.mjs) ----------
+{
+  if (process.env.WRITES_OUT) writeFileSync(process.env.WRITES_OUT, JSON.stringify({ writes: allWrites, reads: allReads }));   // inspect: node tools/rules-shape.mjs <file>
+  const rep = checkRules(readFileSync(new URL('../../firestore.rules', import.meta.url), 'utf8'), allWrites, allReads);
+  console.log(`rules cross-check: ${rep.stats.writes} writes and ${rep.stats.reads} distinct reads checked against ${rep.stats.rulePaths} rule paths; write targets whose rule has no key list: ${rep.unkeyed.join(', ') || 'none'}`);
+  check('RULES-SHAPE the page only writes and reads what firestore.rules has a matching, non-denied rule for', rep.problems.length === 0, rep.problems.join(' || '));
+  check('RULES-SHAPE the cross-check saw a meaningful number of writes (not an empty log)', rep.stats.writes >= 30, String(rep.stats.writes));
+}
 const failed = results.filter(r => !r.ok).length;
 console.log(`\n${results.length - failed}/${results.length} passed`); process.exit(failed ? 1 : 0);
