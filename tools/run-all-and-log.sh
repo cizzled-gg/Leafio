@@ -34,8 +34,9 @@ section() {   # section "<name>" <command...>   runs it, records PASS/FAIL, prin
   cat "$out"
   echo "---- $name: exit code $rc, $(( $(date +%s) - t0 )) s"
   grep -E "^# (tests|pass|fail|skipped)|[0-9]+/[0-9]+ passed|rules cross-check:|^SKIPPED|^SYNTAX FAIL|^UNDEFINED" "$out" | sed 's/^/     key line: /' | cut -c1-200
+  if [ "$rc" = 0 ] && grep -q '^SKIPPED' "$out"; then note "$name" "PARTIAL: exit 0 but a step was SKIPPED (see the key lines above); not a full pass"
+  elif [ "$rc" = 0 ]; then note "$name" "PASS ($(( $(date +%s) - t0 )) s)"; else note "$name" "FAIL (exit $rc)"; fi
   rm -f "$out"
-  if [ "$rc" = 0 ]; then note "$name" "PASS ($(( $(date +%s) - t0 )) s)"; else note "$name" "FAIL (exit $rc)"; fi
   return 0
 }
 skip() { echo; echo "################ $1 ################"; echo "SKIPPED: $2"; note "$1" "SKIPPED: $2"; }
@@ -51,10 +52,14 @@ main() {
   echo "java         : $( (java -version 2>&1 | head -1) || echo none)"
   echo "firebase CLI : $( (node_modules/.bin/firebase --version 2>/dev/null || firebase --version 2>/dev/null) | tail -1 || true)"
   echo "node_modules : $([ -d node_modules ] && echo present || echo MISSING)   firebase-admin: $([ -d node_modules/firebase-admin ] && echo installed || echo not-installed)"
-  echo "chromium     : $(node -e "import('./tools/browser/harness.mjs').then(async m=>{const h=await m.open();await h.close();console.log('launches')}).catch(e=>{console.log('does NOT launch: '+String(e.message).split('\n')[0])})" 2>&1 | tail -1)"
+  CHR="$(timeout 60 node -e "import('./tools/browser/harness.mjs').then(async m=>{const h=await m.open();await h.close();console.log('launches');process.exit(0)}).catch(e=>{console.log('does NOT launch: '+String(e.message).split('\\n')[0]);process.exit(0)})" 2>&1 | tail -1)"
+  [ -n "$CHR" ] || CHR="does NOT launch: the check timed out after 60 s"
+  echo "chromium     : $CHR"
 
   AUTO="${LEAFIO_AUTO_INSTALL:-$([ "${CODESPACES:-}" = true ] && echo 1 || echo 0)}"
   if [ ! -d node_modules ] && [ "$AUTO" = 1 ]; then section "npm install (first time only)" npm install --no-audit --no-fund; fi
+
+  if ! echo "$CHR" | grep -q '^launches' && [ "$AUTO" = 1 ]; then section "install Chromium for the browser tests (first time only)" npx playwright install --with-deps chromium; fi
 
   # 1. everything that needs no network and no Firebase project: syntax, unit tests, type checker, load smoke, browser suite with a stand-in for Firebase
   if [ "${LEAFIO_SKIP_CHECKALL:-0}" = 1 ]; then skip "check-all (syntax, unit tests, types, smoke, browser suite)" "LEAFIO_SKIP_CHECKALL=1 was set"; else
