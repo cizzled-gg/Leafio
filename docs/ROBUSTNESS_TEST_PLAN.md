@@ -112,11 +112,11 @@ Inject these in a **test project** (console or Admin SDK) one at a time into `ro
 | ID | Test | Expected |
 |---|---|---|
 | D1 | Wrong password at unlock | "Wrong password", key stays locked, no crash |
-| D2 | Peer resets their key (`create-user.js reset-key`) | your chat shows **⚠ Key changed**, sending blocked, both fingerprints visible, old messages show "can't read" |
+| D2 | Peer resets their key (`create-user.js reset-key <handle> --yes`; without `--yes` it must stop and warn) | your chat shows **⚠ Key changed**, sending blocked, both fingerprints visible, old messages show "can't read" |
 | D3 | Operator swaps `users/{peer}.publicKey` | identical to D2 (this is the MITM case) |
 | D4 | Clear browser data, log in again | password unlocks; **pins are gone** so peers are trusted on first use again: expected limitation, compare fingerprints for high-value contacts |
 | D5 | Log out | `priv:<uid>` removed from IndexedDB |
-| D6 | Admin `passwd` | user can log in, new key is created, contacts see D2 |
+| D6 | Admin `passwd <handle> <pw> --yes` (without `--yes` it must stop and warn) | user can log in, new key is created, contacts see D2 |
 | D7 | Two tabs, key reset in one | the other tab updates or blocks; no silent send to the old key |
 
 ### E. Hosting and supply chain

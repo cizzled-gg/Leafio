@@ -15,9 +15,10 @@ import {
 } from "./leafio-crypto.js";
 import {
   FONTS, fontStack, esc, renderRich, cleanFile, safePhoto, cleanEnvelope, cleanQuote, LIMITS,
-  cleanLinks, cleanAvail, availabilityText, cleanPoll, pollIsOpen, tallyVotes, cleanRating, POLL,
+  cleanLinks, cleanAvail, availabilityText, cleanPoll, pollIsOpen, tallyVotes, cleanRating, POLL, cleanAvatarDoc, resolveAvatar,
   extractRuns as extractRunsFrom
 } from "./leafio-safe.js";
+import { QUICK, CATEGORIES, addRecent, isReactable } from "./leafio-emoji.js";
 import { createIdleMonitor } from "./leafio-idle.js";
 import { PRESETS, ALL_VARS, BACKGROUNDS, cleanBg, cleanTheme, effectiveTheme, themeVars } from "./leafio-theme.js";
 
@@ -88,14 +89,11 @@ function fmtLeft(ms){
   return Math.max(1,m)+'m left';
 }
 
-const EMOJI = {
-  'Reactions':['👍','👎','❤️','🔥','😂','😮','😢','🎉','👀','🙏','💯','✅'],
-  'Faces':['😀','😄','😊','🙂','😉','😍','🥰','😘','🤗','🤔','🤨','😐','😑','🙄','😴','😭','😤','😡','🥳','🤯','😇','🤓','😎','🥲'],
-  'Hands':['👋','🤝','✌️','🤞','👌','🤌','👏','🙌','💪','🫶','🤙','☝️'],
-  'Things':['⭐','🌙','☀️','⚡','🌊','🍀','🌸','🎮','🎧','📌','🔒','🦊','🐺','🐱','🍕','☕','🎂','🏆','💎','🚀','📎','🛡']
-};
+/* the emoji list lives in leafio-emoji.js (generated; see tools/gen-emoji.mjs) */
 
 /* ===================== IndexedDB (private key at rest) ===================== */
+/* The storage name keeps its old spelling ON PURPOSE: this database holds the cached DM key AND the pinned peer keys (trust-on-first-use).
+   A new name would silently forget every pin. A copy-over migration is planned (.nocommit/PLAN.md, Tier 3). */
 const IDB_NAME='foxie-keys', IDB_STORE='k';
 function idbOpen(){
   return new Promise((res,rej)=>{
@@ -150,7 +148,7 @@ const S = {
   rxE:new Map(), rxD:new Map(), legacyRx:new Map(),
   presence:new Map(), stars:new Set(), replyTo:null, invisible:false, stateLoaded:false,
   editing:null, sheetOpener:null, pollVotes:new Map(), pollSubs:new Map(), revSeen:new Map(), isMod:false, everyonePins:[], myPrivate:{links:[],avail:null}, themeGlobal:null,
-  profiles:new Map(),
+  profiles:new Map(), avatars:new Map(),
   following:new Set(), followers:new Set(),
   reqIn:[], reqOut:[],
   threads:new Map(),
@@ -191,7 +189,7 @@ $('#loginForm').addEventListener('submit', async e=>{
 });
 
 $('#btnLogout').addEventListener('click', async ()=>{
-  if(!confirm('Log out of Foxie on this device?\n\nThe cached decryption key is removed from this device; you will enter your password again next time.')) return;
+  if(!confirm('Log out of Leafio on this device?\n\nThe cached decryption key is removed from this device; you will enter your password again next time.')) return;
   await performLogout();
 });
 
@@ -426,14 +424,50 @@ function presenceText(uid){
   return '⚫ Offline'+(pr && pr.at ? ' · last seen '+fmtDay(tsMs(pr.at))+' '+fmtTime(tsMs(pr.at)) : '');
 }
 
+/* Avatars: one document per member (avatars/{uid}), read when an avatar is first drawn and kept for the session, so the
+   `users` stream every client holds no longer carries pictures. Until a member has such a document the old users.photo
+   is shown (resolveAvatar), so nothing changes for anyone before the migration has run. */
+const _avBusy = new Map();
+function loadAvatar(uid, force=false){
+  if(!uid) return Promise.resolve();
+  if(_avBusy.has(uid)) return _avBusy.get(uid);
+  if(S.avatars.has(uid) && !force) return Promise.resolve();          // a failed read is remembered too: no retry loop on every redraw
+  const p=getDoc(doc(db,'avatars',uid))
+    .then(s=>{ S.avatars.set(uid, cleanAvatarDoc(s.exists() ? s.data() : null)); })
+    .catch(()=>{ if(!S.avatars.has(uid)) S.avatars.set(uid, {photo:null, photo2:null, has:false, failed:true}); })
+    .finally(()=>{
+      _avBusy.delete(uid); repaintAvatars(uid);
+      if(uid===S.uid){ try{ scanProfilePrivacy(); }catch(_){} }
+    });
+  _avBusy.set(uid,p); return p;
+}
+const initialOf = uid => (shownName(uid).replace(/^@/,'')[0]||'?').toUpperCase();
+/* Draws the pictures into an avatar node and keeps its presence dot. The second picture is shown only at the large sizes,
+   and only behind a main picture (without one it would sit under a bare letter). */
+function fillAvatar(n, letter, a, big){
+  const dot=n.querySelector(':scope > .dot');
+  [...n.childNodes].forEach(c=>{ if(c!==dot) c.remove(); });
+  const two = !!(big && a.photo && a.photo2);
+  n.classList.toggle('has2', two);
+  if(two){ const b=el('div','av2'); const i=el('img'); i.src=a.photo2; i.alt=''; b.appendChild(i); n.appendChild(b); }
+  if(a.photo){ const i=el('img'); i.src=a.photo; i.alt=''; n.appendChild(i); }
+  else n.appendChild(document.createTextNode(letter));
+  if(dot) n.appendChild(dot);
+}
+function repaintAvatars(uid){
+  const a=resolveAvatar(S.avatars.get(uid), prof(uid).photo), L=initialOf(uid);
+  [...document.querySelectorAll('.av[data-uid]')].filter(n=>n.dataset.uid===uid).forEach(n=>{
+    if(n.dataset.lock) return;                                         // a picture being chosen in Settings is not overwritten
+    fillAvatar(n, L, a, n.classList.contains('lg')||n.classList.contains('xl'));
+  });
+}
 function avatarNode(uid, size=''){
-  const p = prof(uid);
-  const n = el('div','av '+size);
-  const ph = safePhoto(p.photo);
-  if(ph){ const i=el('img'); i.src=ph; i.alt=''; n.appendChild(i); }
-  else { n.textContent = (shownName(uid).replace(/^@/,'')[0]||'?').toUpperCase(); }
-  const d = el('div','dot'+(isOnline(uid)?' on':''));
-  n.appendChild(d);
+  const n = el('div','av '+size); n.dataset.uid = uid;
+  const big = size==='lg'||size==='xl', had = S.avatars.has(uid);
+  n.appendChild(el('div','dot'+(isOnline(uid)?' on':'')));
+  fillAvatar(n, initialOf(uid), resolveAvatar(S.avatars.get(uid), prof(uid).photo), big);
+  // nodes are built before they are attached, so repaintAvatars() (which searches the document) can miss this one: it refreshes itself
+  if(!had) loadAvatar(uid).then(()=>{ if(!n.dataset.lock) fillAvatar(n, initialOf(uid), resolveAvatar(S.avatars.get(uid), prof(uid).photo), big); });
   return n;
 }
 function nameNode(uid, tag='span'){
@@ -1513,21 +1547,42 @@ async function send(){
 
 /* ===================== emoji picker ===================== */
 let emojiTarget=null;
+const EMOJI_TABS = [{id:'recent',label:'Recently used',icon:'🕘'}, {id:'quick',label:'Quick reactions',icon:'👍'}, ...CATEGORIES.map(c=>({id:c.id,label:c.label,icon:c.icon}))];
+let emojiTab='quick', emojiRecent=[];
+try{ emojiRecent=(JSON.parse(sessionStorage.getItem('leafio.recentEmoji')||'[]')||[]).filter(isReactable).slice(0,24); }catch(e){}   // this tab only: gone when the tab closes
+function emojiListFor(id){ return id==='recent' ? emojiRecent : id==='quick' ? QUICK : (CATEGORIES.find(c=>c.id===id)||{list:[]}).list; }
+/* Only the open category is drawn (about 100-180 buttons), and one click listener serves them all: a long list costs nothing on a slow phone. */
+function showEmojiTab(id){
+  emojiTab=id;
+  const host=$('#emoji');
+  host.querySelectorAll('.etabs button').forEach(b=>{ const on=b.dataset.tab===id; b.classList.toggle('on',on); b.setAttribute('aria-selected',String(on)); });
+  const body=host.querySelector('.ebody'); body.textContent='';
+  const list=emojiListFor(id);
+  const t=EMOJI_TABS.find(x=>x.id===id); body.appendChild(el('div','eh',t?t.label:''));
+  if(!list.length){ body.appendChild(el('div','eh','Nothing here yet: emoji you use show up here.')); body.scrollTop=0; return; }
+  const g=el('div','eg'); const frag=document.createDocumentFragment();
+  for(const e of list){ const b=el('button',null,e); b.type='button'; frag.appendChild(b); }
+  g.appendChild(frag); body.appendChild(g); body.scrollTop=0;
+}
 function buildEmojiPicker(){
   const host=$('#emoji'); host.innerHTML='';
-  for(const [group, list] of Object.entries(EMOJI)){
-    host.appendChild(el('div','eh',group));
-    const g=el('div','eg');
-    for(const e of list){
-      const b=el('button',null,e);
-      b.addEventListener('click', ()=>{ if(emojiTarget) emojiTarget(e); closeEmoji(); });
-      g.appendChild(b);
-    }
-    host.appendChild(g);
-  }
+  const tabs=el('div','etabs'); tabs.setAttribute('role','tablist');
+  for(const t of EMOJI_TABS){ const b=el('button',null,t.icon); b.type='button'; b.dataset.tab=t.id; b.setAttribute('role','tab'); b.setAttribute('aria-label',t.label); b.title=t.label; tabs.appendChild(b); }
+  const body=el('div','ebody');
+  host.append(tabs, body);
+  tabs.addEventListener('click', e=>{ const b=e.target.closest('button'); if(b) showEmojiTab(b.dataset.tab); });
+  body.addEventListener('click', e=>{
+    const b=e.target.closest('.eg button'); if(!b) return;
+    const em=b.textContent; if(!isReactable(em)) return;
+    emojiRecent=addRecent(emojiRecent,em);
+    try{ sessionStorage.setItem('leafio.recentEmoji', JSON.stringify(emojiRecent)); }catch(x){}
+    const cb=emojiTarget; closeEmoji(); if(cb) cb(em);
+  });
+  showEmojiTab(emojiTab);
 }
 function openEmojiFor(anchor, cb){
   emojiTarget=cb;
+  showEmojiTab(emojiRecent.length ? 'recent' : (emojiTab==='recent' ? 'quick' : emojiTab));
   const host=$('#emoji'); host.classList.add('on');
   const r=anchor.getBoundingClientRect();
   const w=294, h=Math.min(262, window.innerHeight-40);
@@ -1554,9 +1609,9 @@ function openWormholeFlow(){
   openSheet('Send a file', `
     <div class="grp">
       <p class="help" style="font-size:12.5px;line-height:1.65">
-        Foxie never stores your file. Files go through
+        Leafio never stores your file. Files go through
         <b>Wormhole</b> (wormhole.app), which encrypts them in your browser before upload
-        and expires the link automatically. Foxie only carries the link.
+        and expires the link automatically. Leafio only carries the link.
       </p>
     </div>
     <div class="grp">
@@ -1593,7 +1648,7 @@ function openWormholeFlow(){
           </select>
         </div>
       </div>
-      <p class="help warn">Foxie cannot read Wormhole's servers, so this countdown reflects what <b>you</b> select here. If Wormhole expires the file sooner, the link simply stops working.</p>
+      <p class="help warn">Leafio cannot read Wormhole's servers, so this countdown reflects what <b>you</b> select here. If Wormhole expires the file sooner, the link simply stops working.</p>
     </div>
   `, [
     {label:'Cancel', cls:'btn-ghost', act:c=>c()},
@@ -1605,7 +1660,7 @@ function openWormholeFlow(){
       if(u.protocol!=='https:'){ errEl.className='help bad'; errEl.textContent='Only https links are accepted.'; return; }
       if(!/(^|\.)wormhole\.app$/i.test(u.hostname)){
         errEl.className='help bad';
-        errEl.textContent='That is not a wormhole.app link. Foxie only carries Wormhole links, so files stay end-to-end encrypted.';
+        errEl.textContent='That is not a wormhole.app link. Leafio only carries Wormhole links, so files stay end-to-end encrypted.';
         return;
       }
       const hours=+$('#whExp',host).value;
@@ -1631,7 +1686,7 @@ function fileCardNode(f){
     top.appendChild(el('div','fc-ic','⚠'));
     const t=el('div'); t.style.minWidth='0';
     t.appendChild(el('div','fc-n','Attachment blocked'));
-    t.appendChild(el('div','fc-s','It does not point to a Wormhole https link, so Foxie will not link it.'));
+    t.appendChild(el('div','fc-s','It does not point to a Wormhole https link, so Leafio will not link it.'));
     top.appendChild(t); card.appendChild(top);
     return card;
   }
@@ -1736,7 +1791,7 @@ function runEnvironmentPrivacyChecks(){
   if(!window.isSecureContext) flagPrivacy('ctx','high','Insecure browsing context',
     'The browser has marked this page as not secure. Storage and crypto guarantees do not hold here.');
   if(navigator.doNotTrack==='1' || navigator.globalPrivacyControl)
-    flagPrivacy('dnt','low','Do Not Track is on','Foxie has no trackers to disable, but your signal is noted. Nothing here is shared with advertisers.');
+    flagPrivacy('dnt','low','Do Not Track is on','Leafio has no trackers to disable, but your signal is noted. Nothing here is shared with advertisers.');
   try{
     if(!window.indexedDB) flagPrivacy('idb','med','Private storage unavailable',
       'IndexedDB is blocked, so your decryption key cannot be cached. You will be asked for your password on every visit.');
@@ -1747,8 +1802,8 @@ function runEnvironmentPrivacyChecks(){
         'The browser may clear your cached decryption key under storage pressure. You would then need your password again — which is recoverable, unlike the key itself.');
     }).catch(()=>{});
   }
-  if(window.self!==window.top) flagPrivacy('frame','high','Foxie is running inside a frame',
-    'Another site has embedded Foxie, which is a classic clickjacking setup. Open it directly from its own address.');
+  if(window.self!==window.top) flagPrivacy('frame','high','Leafio is running inside a frame',
+    'Another site has embedded Leafio, which is a classic clickjacking setup. Open it directly from its own address.');
   flagPrivacy('group','low','The #everyone channel is not encrypted',
     'Group messages are stored so that every signed-in member can read them, and the project owner can read them in the Firebase console. Only direct messages are end-to-end encrypted.');
   flagPrivacy('meta','low','Metadata is always visible to the owner',
@@ -1761,9 +1816,10 @@ function scanProfilePrivacy(){
   if(me.displayName) scanTextPrivacy(me.displayName, 'your display name');
   const open=(me.gameLinks||[]).filter(l=>l.visibility==='everyone');
   if(open.length) flagPrivacy('links','med','Game handles are visible to everyone',
-    open.map(l=>l.game+': '+l.handle).join(' · ')+' — anyone with a Foxie account can see these and search for you on those platforms. Set them to "mutuals only" in Settings → Links if that is not what you want.');
-  if(me.photo) flagPrivacy('photo','low','Your picture was re-encoded',
-    'Foxie redraws avatars through a canvas at '+AVATAR_PX+'px, which discards EXIF metadata such as GPS coordinates and camera serial numbers before anything is uploaded.');
+    open.map(l=>l.game+': '+l.handle).join(' · ')+' — anyone with a Leafio account can see these and search for you on those platforms. Set them to "mutuals only" in Settings → Links if that is not what you want.');
+  const mine=resolveAvatar(S.avatars.get(S.uid), me.photo);
+  if(mine.photo||mine.photo2) flagPrivacy('photo','low','Your picture was re-encoded',
+    'Leafio redraws avatars through a canvas at '+AVATAR_PX+'px, which discards EXIF metadata such as GPS coordinates and camera serial numbers before anything is uploaded.');
 }
 function flagPrivacy(id, sev, title, body){
   if(S.privacyFlags.has(id)) return;
@@ -1897,6 +1953,7 @@ function openProfile(uid){
   const body = openSheet(mine?'Your profile':'Profile', html, mine?[{label:'Edit profile', cls:'btn-primary', act:c=>{c(); openSettings('identity');}}]:[]);
 
   const av=avatarNode(uid,'xl'); $('#pfAv',body).replaceWith(av); av.id='pfAv';
+  loadAvatar(uid,true);                                   // someone's picture may have changed since it was cached
   const nm=$('#pfName',body);
   nm.textContent=shownName(uid);
   nm.style.fontFamily=fontStack(p.nameFont||'Inter');
@@ -1956,7 +2013,7 @@ function paintRelActions(uid, host){
 function openChannelInfo(){
   openSheet('#everyone', `
     <p class="help" style="font-size:13px;line-height:1.7">
-      The open channel. Everyone with a Foxie account can read and write here.
+      The open channel. Everyone with a Leafio account can read and write here.
     </p>
     <div class="grp" style="margin-top:16px">
       <h4>What is protected</h4>
@@ -2065,7 +2122,7 @@ $('#btnNotif').addEventListener('click', async ()=>{
 $('#btnPrivacy').addEventListener('click', ()=>{
   const flags=[...S.privacyFlags.values()].sort((a,b)=>({high:0,med:1,low:2}[a.sev]-{high:0,med:1,low:2}[b.sev]));
   openSheet('Privacy centre', `
-    <p class="help" style="margin-bottom:14px">${flags.length} finding${flags.length===1?'':'s'} from ${PRIV_RULES.length+9} independent checks. These are warnings, not blocks — Foxie never silently rewrites or refuses your message.</p>
+    <p class="help" style="margin-bottom:14px">${flags.length} finding${flags.length===1?'':'s'} from ${PRIV_RULES.length+9} independent checks. These are warnings, not blocks — Leafio never silently rewrites or refuses your message.</p>
     <div id="pvList"></div>`, [], {wide:true});
   const h=$('#pvList');
   if(!flags.length) h.appendChild(el('div','help','Nothing flagged so far.'));
@@ -2120,7 +2177,15 @@ function openSettings(startTab='identity'){
             <button class="btn btn-ghost mini" id="stClear">Remove picture</button>
           </div>
         </div>
-        <p class="help">Redrawn to ${AVATAR_PX}×${AVATAR_PX} in your browser before upload, which strips EXIF data including GPS.</p>
+        <h4 style="margin-top:16px">Second picture</h4>
+        <div class="inline">
+          <div class="stack" style="flex:1">
+            <input type="file" id="stFile2" accept="image/*" style="display:none" aria-label="Choose a second profile picture" />
+            <button class="btn btn-ghost mini" id="stPick2">Choose a second image…</button>
+            <button class="btn btn-ghost mini" id="stClear2">Remove second picture</button>
+          </div>
+        </div>
+        <p class="help">The second picture peeks out from behind your main one on your profile card, and only shows when you have a main picture. Both are redrawn to ${AVATAR_PX}×${AVATAR_PX} in your browser before upload, which strips EXIF data including GPS.</p>
       </div>
       <div class="grp">
         <h4>Display name</h4>
@@ -2195,7 +2260,7 @@ function openSettings(startTab='identity'){
         <p class="help">No URLs — just the platform and your name on it. You choose who can see each one.</p>
         <div id="stLinks" style="margin-top:11px"></div>
         <div class="two" style="margin-top:10px">
-          <input class="inp" id="lkGame" placeholder="Minecraft, Among Us, Foxie…" maxlength="28" />
+          <input class="inp" id="lkGame" placeholder="Minecraft, Among Us, Leafio…" maxlength="28" />
           <input class="inp" id="lkHandle" placeholder="your handle there" maxlength="40" />
         </div>
         <div class="inline" style="margin-top:9px">
@@ -2211,7 +2276,7 @@ function openSettings(startTab='identity'){
     <div class="pane" data-p="security">
       <div class="grp">
         <h4>Change your password</h4>
-        <p class="help">You set this yourself. Nobody — not the person who created your account, not Foxie — can read it back. Firebase stores only a scrypt hash.</p>
+        <p class="help">You set this yourself. Nobody — not the person who created your account, not Leafio — can read it back. Firebase stores only a scrypt hash.</p>
         <div class="stack" style="margin-top:11px">
           <div><label>Current password</label><input class="inp" type="password" id="pwOld" autocomplete="current-password" /></div>
           <div><label>New password</label><input class="inp" type="password" id="pwNew" autocomplete="new-password" />
@@ -2243,25 +2308,26 @@ function openSettings(startTab='identity'){
   }));
   $('.tab[data-p="'+startTab+'"]', body).click();
 
-  // avatar
+  // avatar: nothing is written until "Save profile"; `pend` holds what was chosen (undefined = unchanged, null = removed)
   const av=avatarNode(S.uid,'lg'); $('#stAv',body).replaceWith(av); av.id='stAv';
-  let newPhoto = undefined;
-  $('#stPick',body).addEventListener('click', ()=>$('#stFile',body).click());
-  $('#stFile',body).addEventListener('change', async e=>{
+  const pend={photo:undefined, photo2:undefined};
+  const showPend=()=>{
+    const base=resolveAvatar(S.avatars.get(S.uid), S.me.photo);
+    const host=$('#stAv',body); host.dataset.lock='1';                 // a late avatar read must not overwrite the preview
+    fillAvatar(host, initialOf(S.uid), {photo:pend.photo!==undefined?pend.photo:base.photo, photo2:pend.photo2!==undefined?pend.photo2:base.photo2}, true);
+  };
+  const pickInto=key=>async e=>{
     const f=e.target.files[0]; if(!f) return;
     if(!f.type.startsWith('image/')){ toast('That is not an image.','bad'); return; }
-    try{
-      newPhoto = await shrinkImage(f, AVATAR_PX);
-      const img=el('img'); img.src=newPhoto;
-      const host=$('#stAv',body); host.innerHTML=''; host.appendChild(img); host.appendChild(el('div','dot on'));
-      toast('Picture ready — press Save profile.','good');
-    }catch(err){ toast('Could not read that image.','bad'); }
-  });
-  $('#stClear',body).addEventListener('click', ()=>{
-    newPhoto=null;
-    const host=$('#stAv',body); host.innerHTML=(shownName(S.uid).replace(/^@/,'')[0]||'?').toUpperCase();
-    host.appendChild(el('div','dot on'));
-  });
+    try{ pend[key]=await shrinkImage(f, AVATAR_PX); showPend(); toast('Picture ready — press Save profile.','good'); }
+    catch(err){ toast('Could not read that image.','bad'); }
+  };
+  $('#stPick',body).addEventListener('click', ()=>$('#stFile',body).click());
+  $('#stFile',body).addEventListener('change', pickInto('photo'));
+  $('#stClear',body).addEventListener('click', ()=>{ pend.photo=null; showPend(); });
+  $('#stPick2',body).addEventListener('click', ()=>$('#stFile2',body).click());
+  $('#stFile2',body).addEventListener('change', pickInto('photo2'));
+  $('#stClear2',body).addEventListener('click', ()=>{ pend.photo2=null; showPend(); });
 
   // name style
   const fsel=$('#stFont',body);
@@ -2351,7 +2417,7 @@ function openSettings(startTab='identity'){
   $('#pwGo',body).addEventListener('click', ()=>changePassword(body));
 
   // expose for save
-  body._getPhoto = ()=>newPhoto;
+  body._getPhotos = ()=>pend;
   body._getLinks = ()=>links;
 }
 
@@ -2432,12 +2498,11 @@ async function saveProfile(close, body, btn){
     const nameFont=$('#stFont',body).value;
     const nameColor=$('#stColor',body).value;
     const links=body._getLinks();
-    const photo=body._getPhoto();
+    const pics=body._getPhotos();
     const newHandle=$('#stHandle',body).value.trim().toLowerCase();
 
     const patch = {displayName:displayName||null, status, bio, nameFont, nameColor, mood, skill, hobby,
       gameLinks:links.filter(l=>l.visibility==='everyone').slice(0,12).map(l=>({game:String(l.game).slice(0,28), handle:String(l.handle).slice(0,40), visibility:'everyone'}))};
-    if(photo!==undefined) patch.photo = photo;
 
     // handle change: claim the new handle, release the old one and update the profile in ONE batch,
     // so a half-finished rename can never leave a handle pointing at the wrong place
@@ -2455,6 +2520,18 @@ async function saveProfile(close, body, btn){
       if(S.me.username) batch.delete(doc(db,'usernames',S.me.username));
       patch.username = newHandle;
     }
+    // pictures go to avatars/{uid}. Both fields are always written, so the current values are read first (never overwrite
+    // a picture the page could not load); the old copy on the public profile is cleared in the same commit.
+    let outPics=null;
+    if(pics.photo!==undefined || pics.photo2!==undefined){
+      await loadAvatar(S.uid, true);
+      const cur=S.avatars.get(S.uid);
+      if(!cur || cur.failed){ toast('Could not read your current pictures, so they were not changed. Try again.','bad',6000); btn.disabled=false; return; }
+      const base=resolveAvatar(cur, S.me.photo);
+      outPics={ photo:pics.photo!==undefined?pics.photo:base.photo, photo2:pics.photo2!==undefined?pics.photo2:base.photo2 };
+      batch.set(doc(db,'avatars',S.uid), {photo:outPics.photo, photo2:outPics.photo2, updatedAt:serverTimestamp()});
+      if(S.me.photo) patch.photo=null;
+    }
     // mutuals-only links and the availability window go to the private record (readable by mutual followers only)
     const privLinks=cleanLinks(links.filter(l=>l.visibility!=='everyone'));
     const avFrom=$('#stAvFrom',body).value, avTo=$('#stAvTo',body).value;
@@ -2467,6 +2544,7 @@ async function saveProfile(close, body, btn){
       toast('Handle changed — log in with @'+newHandle+' from now on.','good',7000);
       logLocal('social','Changed handle to @'+newHandle);
     }
+    if(outPics){ S.avatars.set(S.uid, {...outPics, has:true}); repaintAvatars(S.uid); }
     S.me={...S.me, ...patch};
     paintMe(); renderDmList(); renderChatbar();
     S.privacyFlags.delete('links'); S.privacyFlags.delete('photo');

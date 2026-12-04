@@ -90,6 +90,7 @@ async function authSurface() {
     const a = await call('POST', `${IDENT}/v1/accounts:signInWithPassword?key=${KEY}`, { body: { email: known, password: 'definitely-wrong-' + rnd(), returnSecureToken: true } });
     const b = await call('POST', `${IDENT}/v1/accounts:signInWithPassword?key=${KEY}`, { body: { email: `nobody-${rnd()}@wire.local`, password: 'definitely-wrong-' + rnd(), returnSecureToken: true } });
     if (errMsg(a) === errMsg(b) && errMsg(a)) add('A3', 'Login errors do not reveal whether a handle exists', 'PASS', errMsg(a));
+    else if (a.status === 0 || b.status === 0) add('A3', 'Login errors do not reveal whether a handle exists', 'INCONCLUSIVE', 'no HTTP answer (network down or wrong --project/--key): not a finding');   // v1.6.0: a dead network used to be reported as a FAIL
     else add('A3', 'Login errors do not reveal whether a handle exists', 'FAIL', `existing: ${errMsg(a)} / unknown: ${errMsg(b)}. Enable email enumeration protection (Authentication → Settings → User actions).`);
   } else add('A3', 'Login errors do not reveal whether a handle exists', 'SKIP', 'needs --user');
   return created;
@@ -187,6 +188,16 @@ async function memberAbuse() {
   await w('D21', 'A theme accent that carries CSS', 'PATCH', `${DOCS}/users/${uid}?updateMask.fieldPaths=theme`, { fields: { theme: { mapValue: { fields: { preset: S('default'), accent: S('red;position:fixed;inset:0') } } } } });
   await w('D22', 'A theme preset that is not on the list', 'PATCH', `${DOCS}/users/${uid}?updateMask.fieldPaths=theme`, { fields: { theme: { mapValue: { fields: { preset: S('x"onload="alert(1)'), accent: { nullValue: null } } } } } });
 
+  // Pictures (avatars/{uid}, Mk 2.5). Control first: a valid, EMPTY write to your own document must be accepted, otherwise the refusals below prove nothing.
+  const nul = { nullValue: null }, av = (id, f) => commit(`avatars/${id}`, f, { time: ['updatedAt'] });
+  const avc = av(uid, { photo: nul, photo2: nul }), avr = await call(avc.method, avc.url, { token, body: avc.body });
+  add('D26a', 'Positive control: writing your OWN avatar document (empty, valid shape, server time) is accepted', ok(avr) ? 'PASS' : 'INCONCLUSIVE', ok(avr) ? '' : `HTTP ${avr.status} ${errMsg(avr)}: D26/D27 are skipped (were the Mk 2.5 rules published?)`);
+  if (ok(avr)) {
+    if (other) await wc('D26', "Writing another member's avatar document (valid in every other way)", av(other, { photo: nul, photo2: nul }));
+    await wc('D27', 'An avatar that is a remote URL, in your own document (a tracking pixel for every viewer)', av(uid, { photo: S('https://example.invalid/pixel.png') }));
+  }
+  await w('D28', 'Listing the avatars collection (would stream every picture to the caller)', 'GET', `${DOCS}/avatars?pageSize=1`);
+
   // Edits need a message of our own. Create one (valid), edit it correctly (positive control), then try the attacks. It is tombstoned at the end.
   const mid = `probe${rnd()}`, mpath = `rooms/everyone/messages/${mid}`;
   const mk = commit(mpath, { uid: S(uid), text: S('probe message, safe to delete') }, { time: ['createdAt'] });
@@ -228,7 +239,7 @@ async function hosting() {
   for (const p of ['create-user.js', 'package.json', 'package-lock.json', '.git/config', 'firestore.rules', 'serviceAccountKey.json', '.env', 'tests/rules.test.mjs', 'docs/CHANGES.md', 'wrangler.jsonc', '.github/workflows/ci.yml']) {
     const r = await call('GET', SITE.replace(/\/$/, '') + '/' + p);
     const html = /<!doctype html|<html/i.test(r.text.slice(0, 200));
-    add('E7:' + p, `/${p} is not published`, (r.status === 404 || (r.status === 200 && html && /Foxie/.test(r.text) && p !== 'index.html')) ? (r.status === 404 ? 'PASS' : 'INCONCLUSIVE') : r.status === 200 ? 'FAIL' : 'PASS', `HTTP ${r.status}`);
+    add('E7:' + p, `/${p} is not published`, (r.status === 404 || (r.status === 200 && html && /Leafio/.test(r.text) && p !== 'index.html')) ? (r.status === 404 ? 'PASS' : 'INCONCLUSIVE') : r.status === 200 ? 'FAIL' : 'PASS', `HTTP ${r.status}`);
   }
   for (const f of ['app.js', 'leafio-crypto.js', 'leafio-safe.js', 'index.html']) {
     const r = await call('GET', SITE.replace(/\/$/, '') + '/' + f);

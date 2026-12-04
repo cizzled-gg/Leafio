@@ -155,6 +155,25 @@ service cloud.firestore {
                       || (request.resource.data.theme.accent is string && request.resource.data.theme.accent.matches('^#[0-9a-f]{6}$')))));
     }
 
+    // Pictures live apart from the profile: every client streams ALL profiles, so a 70 kB picture (two now) inside each one
+    // multiplied everyone's download. Here they are read one document at a time, when first drawn, and never listed.
+    // `photo` is the main picture, `photo2` the one that peeks out from behind it. Same strict shape as the old users.photo:
+    // an inline JPEG data URI of bounded size or null, never a URL (a remote image is an IP-tracking pixel).
+    match /avatars/{u} {
+      function pic(v) {
+        return v == null
+            || (isStr(v, 70000) && v.matches('^data:image/jpeg;base64,[A-Za-z0-9+/=]+$'));
+      }
+      allow get:  if signedIn();
+      allow list: if false;
+      allow create, update: if signedIn() && uid() == u
+                    && request.resource.data.keys().hasOnly(['photo', 'photo2', 'updatedAt'])
+                    && request.resource.data.updatedAt == request.time
+                    && (!('photo' in request.resource.data) || pic(request.resource.data.photo))
+                    && (!('photo2' in request.resource.data) || pic(request.resource.data.photo2));
+      allow delete: if false;
+    }
+
     // Details only people you follow mutually (and you) may read: this is REAL enforcement, unlike a field on the
     // world-readable profile. Holds game handles marked "mutuals only" and today's availability window.
     match /profilePrivate/{u} {

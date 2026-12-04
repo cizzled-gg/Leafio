@@ -26,5 +26,7 @@
   Cache-Control: public, max-age=0, must-revalidate
 /leafio-theme.js
   Cache-Control: public, max-age=0, must-revalidate
+/leafio-emoji.js
+  Cache-Control: public, max-age=0, must-revalidate
 /style.css
   Cache-Control: public, max-age=0, must-revalidate

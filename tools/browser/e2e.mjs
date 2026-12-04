@@ -2,6 +2,7 @@
 //   node tools/browser/e2e.mjs            # run all; exits 1 on any failure; screenshots in $SHOTS (default /tmp/leafio-shots)
 import { open, allWrites, allReads } from './harness.mjs'; import { checkRules } from '../rules-shape.mjs'; import { readFileSync, writeFileSync } from 'node:fs'; import { mkdirSync } from 'node:fs';
 import { generateIdentity, deriveDmKeys, encryptDmV2, decryptDm, fingerprintJwk } from '../../public/leafio-crypto.js';
+import { RED, BLUE, GREEN } from './jpegs.mjs';
 const SHOTS = process.env.SHOTS || '/tmp/leafio-shots'; mkdirSync(SHOTS, { recursive: true });
 const results = []; const check = (name, ok, extra = '') => { results.push({ name, ok }); console.log((ok ? 'PASS ' : 'FAIL ') + name + (ok ? '' : '  ' + extra)); };
 const accounts = { 'alice@wire.local': { uid: 'uidA', pw: 'pw-alice' }, 'bob@wire.local': { uid: 'uidB', pw: 'pw-bob' } };
@@ -275,8 +276,8 @@ const msgTexts = h => h.page.$$eval('#msgs .msg, #msgs [class*="msg"]', ns => ns
     });
     await P.waitForTimeout(500);
     await P.click('#sheetHost button:has-text("Save profile")'); await P.waitForTimeout(900);
-    const photo = (await P.evaluate(() => globalThis.__FB.store.get('users/uidA'))).photo;
-    check('S7 avatar upload stores an inline JPEG data URL within the rules size cap', typeof photo === 'string' && /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(photo) && photo.length <= 70000, String(photo).slice(0, 60) + ' len=' + (photo || '').length);
+    const av = await P.evaluate(() => globalThis.__FB.store.get('avatars/uidA')), photo = (av || {}).photo;
+    check('S7 avatar upload stores an inline JPEG data URL within the rules size cap, in avatars/{uid} (not on the profile)', typeof photo === 'string' && /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(photo) && photo.length <= 70000 && !(await P.evaluate(() => globalThis.__FB.store.get('users/uidA'))).photo, String(photo).slice(0, 60) + ' len=' + (photo || '').length);
     check('S7 the avatar is drawn in the page', await P.evaluate(() => !!document.querySelector('#app .av img[src^="data:image/jpeg"]')));
   } catch (e) { check('S7 scenario completed', false, e.message.split('\n')[0]); await P.screenshot({ path: SHOTS + '/s7-error.png' }).catch(() => {}); }
   check('S7 no page errors / console errors / CSP violations', h.problems.length === 0, h.problems.join(' || '));
@@ -412,9 +413,28 @@ const h10 = await open({ accounts, store: seed() });                    // no ra
     // reaction on, reaction off
     for (const expectOn of [true, false]) {
       await P.hover('#msgs >> text=first message'); await P.click('#msgs .m:has-text("first message") button[title="React"]');
-      await P.click('#emoji button >> nth=0'); await P.waitForTimeout(400);
+      await P.click('#emoji .eg button >> nth=0'); await P.waitForTimeout(400);
       check('S11 reaction toggled ' + (expectOn ? 'on' : 'off') + ' (document id ends with my uid)', keys(await S(), /^rooms\/everyone\/reactions\/m1_[0-9a-f-]+_uidA$/).length === (expectOn ? 1 : 0));
     }
+    // emoji picker (v1.6.0): tabs, one category drawn at a time, recents, a rare emoji works as a reaction and in the composer
+    await P.hover('#msgs >> text=first message'); await P.click('#msgs .m:has-text("first message") button[title="React"]');
+    const tabInfo = await P.evaluate(() => [...document.querySelectorAll('#emoji .etabs button')].map(b => ({ t: b.dataset.tab, n: b.getAttribute('aria-label') })));
+    check('S11b emoji picker has 10 named tabs (recent, quick + 8 categories)', tabInfo.length === 10 && tabInfo.every(x => x.t && x.n), JSON.stringify(tabInfo.map(x => x.t)));
+    check('S11b picker opens on Recently used after a reaction was picked', await P.evaluate(() => document.querySelector('#emoji .etabs button.on')?.dataset.tab) === 'recent');
+    await P.click('#emoji .etabs button[data-tab="objects"]');
+    const objN = await P.evaluate(() => document.querySelectorAll('#emoji .eg button').length);
+    check('S11b one category is drawn at a time (objects: 100-250 buttons, not the whole list)', objN >= 100 && objN <= 250, String(objN));
+    const rare = await P.evaluate(() => document.querySelectorAll('#emoji .eg button')[60].textContent);   // same index that is clicked next
+    await P.click('#emoji .eg button >> nth=60'); await P.waitForTimeout(400);
+    const hex = [...rare].map(c => c.codePointAt(0).toString(16)).join('-');
+    const rk = keys(await S(), new RegExp('^rooms/everyone/reactions/m1_' + hex + '_uidA$'));
+    check('S11b a reaction picked from the Objects tab is written with its own hex id and emoji field', rk.length === 1 && (await S())[rk[0]].emoji === rare, rare + ' ' + hex);
+    await P.hover('#msgs >> text=first message'); await P.click('#msgs .m:has-text("first message") button[title="React"]');
+    check('S11b the emoji just used is first under Recently used', await P.evaluate(() => document.querySelector('#emoji .eg button')?.textContent) === rare);
+    await P.click('#emoji .eg button >> nth=0'); await P.waitForTimeout(400);   // toggle it off again so later checks see the original state
+    check('S11b reaction removed again', keys(await S(), new RegExp('^rooms/everyone/reactions/m1_' + hex + '_uidA$')).length === 0);
+    await P.click('#btnEmoji'); await P.click('#emoji .etabs button[data-tab="smileys"]'); await P.click('#emoji .eg button >> nth=1'); await P.waitForTimeout(200);
+    check('S11b the composer button inserts the chosen emoji into the editor', (await P.evaluate(() => document.querySelector('#editor')?.textContent || '')).length > 0);
     // star
     await P.hover('#msgs >> text=first message'); await P.click('#msgs .m:has-text("first message") button[title^="Star"]'); await P.waitForTimeout(400);
     check('S11 star is kept in my private userState', ((await S())['userState/uidA'] || {}).stars?.includes('everyone|m1'), JSON.stringify((await S())['userState/uidA']));
@@ -448,6 +468,95 @@ const h10 = await open({ accounts, store: seed() });                    // no ra
     check('S11 availability is written to the private record, not the public profile', !!(st['profilePrivate/uidA'] || {}).avail && st['profilePrivate/uidA'].avail.from === '18:00' && !('avail' in (st['users/uidA'] || {})), JSON.stringify(st['profilePrivate/uidA']));
   } catch (e) { check('S11 scenario completed', false, e.message.split('\n')[0]); await P.screenshot({ path: SHOTS + '/s11-error.png' }).catch(() => {}); }
   check('S11 no page errors / console errors / CSP violations', h.problems.length === 0, h.problems.join(' || '));
+  await h.close();
+}
+
+// ---------- scenario 12: avatars are read one document at a time; legacy photos still show; second picture; hostile avatar documents ----------
+{
+  const now = Date.now();
+  const store = { ...seed(),
+    'users/uidB': { displayName: 'Bob', username: 'bob', status: '', bio: '' },
+    'users/uidC': { displayName: 'Cara', username: 'cara', status: '', bio: '', photo: GREEN },              // not migrated yet: only the old field
+    'users/uidD': { displayName: 'Dan', username: 'dan', status: '', bio: '' },
+    'avatars/uidB': { photo: RED, photo2: BLUE },
+    'avatars/uidD': { photo: 'https://evil.example/p.png', photo2: 'javascript:window.__pwn=12' },
+    'rooms/everyone/messages/a1': { uid: 'uidB', createdAt: now - 9000, text: 'from bob' },
+    'rooms/everyone/messages/a2': { uid: 'uidC', createdAt: now - 8000, text: 'from cara' },
+    'rooms/everyone/messages/a3': { uid: 'uidD', createdAt: now - 7000, text: 'from dan' } };
+  const h = await open({ accounts, store }); const P = h.page;
+  const S = () => P.evaluate(() => Object.fromEntries(globalThis.__FB.store));
+  const srcs = sel => P.$$eval(sel, ns => ns.map(n => n.getAttribute('src')));
+  try {
+    await login(h, 'alice', 'pw-alice'); await P.waitForTimeout(600);
+    const reads = await P.evaluate(() => globalThis.__FB.reads);
+    check('S12 avatars are fetched one document at a time and the collection is never listed', reads.some(r => r.kind === 'get' && r.path === 'avatars/uidB') && !reads.some(r => r.path === 'avatars' || r.path.startsWith('avatars') && r.kind === 'list'), JSON.stringify(reads.filter(r => /avatars/.test(r.path))));
+    check('S12 a member with an avatars document is drawn from it (main picture in the message gutter)', (await srcs('#msgs .av img')).includes(RED));
+    check('S12 a member with only the old users.photo still shows it (nothing changes before the migration)', (await srcs('#msgs .av img')).includes(GREEN));
+    check('S12 hostile avatar document: no URL / javascript: image is drawn, initial letter instead', !(await srcs('#app img')).some(x => /evil\.example|javascript:/.test(x || '')) && (await P.$$eval('#msgs .av', ns => ns.map(n => n.textContent.trim())))[2].startsWith('D'));
+    // profile card: second picture sits behind the main one
+    await P.click('#msgs .who >> text=Bob'); await P.waitForSelector('#pfAv', { timeout: 4000 }); await P.waitForTimeout(400);
+    check('S12 profile card: main picture, and the second picture behind it', (await srcs('#pfAv > img')).includes(RED) && (await srcs('#pfAv .av2 img')).includes(BLUE) && await P.$eval('#pfAv', n => n.classList.contains('has2')));
+    await P.screenshot({ path: SHOTS + '/s12-profile-two-pictures.png' });
+    const z = await P.evaluate(() => { const a = document.querySelector('#pfAv .av2'), m = document.querySelector('#pfAv > img'); const ra = a.getBoundingClientRect(), rm = m.getBoundingClientRect(); const mid = document.elementFromPoint(rm.left + rm.width / 2, rm.top + rm.height / 2); return { behind: parseInt(getComputedStyle(a).zIndex, 10) < 0, mainOnTop: mid === m, peeks: ra.right > rm.right }; });
+    check('S12 the second picture is painted behind the main one and peeks out beyond it', z.behind && z.mainOnTop && z.peeks, JSON.stringify(z));
+    await P.keyboard.press('Escape'); await P.waitForTimeout(200);
+    await P.click('#msgs .who >> text=Cara'); await P.waitForSelector('#pfAv', { timeout: 4000 }); await P.waitForTimeout(300);
+    check('S12 profile card of a legacy-photo member: main picture, no second one', (await srcs('#pfAv > img')).includes(GREEN) && !(await P.$('#pfAv .av2')));
+    await P.keyboard.press('Escape'); await P.waitForTimeout(200);
+
+    // Settings: choose both pictures, save -> one avatars document, public profile carries no picture
+    const pick = async (inputId, color) => P.evaluate(async ({ inputId, color }) => {
+      const c = document.createElement('canvas'); c.width = 200; c.height = 200; const x = c.getContext('2d'); x.fillStyle = color; x.fillRect(0, 0, 200, 200);
+      const f = new File([await new Promise(r => c.toBlob(r, 'image/png'))], 'a.png', { type: 'image/png' });
+      const dt = new DataTransfer(); dt.items.add(f); const i = document.querySelector(inputId); i.files = dt.files; i.dispatchEvent(new Event('change', { bubbles: true }));
+    }, { inputId, color });
+    await P.click('#btnSettings'); await P.waitForSelector('#stFile2', { state: 'attached', timeout: 4000 });
+    await pick('#stFile', '#cc3333'); await P.waitForTimeout(400); await pick('#stFile2', '#3333cc'); await P.waitForTimeout(400);
+    check('S12 settings preview shows both pictures before saving', (await P.$$('#stAv > img')).length === 1 && (await P.$$('#stAv .av2 img')).length === 1);
+    check('S12 nothing is written before "Save profile"', !(await S())['avatars/uidA']);
+    await P.screenshot({ path: SHOTS + '/s12-settings-preview.png' });
+    await P.click('#sheetHost button:text-is("Save profile")'); await P.waitForTimeout(900);
+    let st = await S(); const a = st['avatars/uidA'] || {};
+    const okJpeg = v => typeof v === 'string' && /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(v) && v.length <= 70000;
+    check('S12 save wrote avatars/uidA with both pictures as inline JPEGs and a server timestamp', okJpeg(a.photo) && okJpeg(a.photo2) && typeof a.updatedAt === 'number', JSON.stringify(Object.keys(a)));
+    check('S12 save left no picture on the public profile', !(st['users/uidA'] || {}).photo);
+    const w = await P.evaluate(() => globalThis.__FB.writes.filter(x => x.path === 'avatars/uidA'));
+    check('S12 the avatars write has exactly the keys photo, photo2, updatedAt', w.length === 1 && Object.keys(w[0].data).sort().join() === 'photo,photo2,updatedAt', JSON.stringify(w.map(x => Object.keys(x.data))));
+
+    // remove only the second picture: the main one must be kept
+    await P.click('#btnSettings'); await P.waitForSelector('#stClear2', { timeout: 4000 }); await P.waitForTimeout(300);
+    await P.click('#stClear2'); await P.click('#sheetHost button:text-is("Save profile")'); await P.waitForTimeout(900);
+    st = await S();
+    check('S12 removing only the second picture keeps the main one', okJpeg((st['avatars/uidA'] || {}).photo) && (st['avatars/uidA'] || {}).photo2 === null, JSON.stringify(Object.keys(st['avatars/uidA'] || {})) + ' ' + String((st['avatars/uidA'] || {}).photo2).slice(0, 20));
+    // remove the main picture: stays removed (no legacy photo reappears)
+    await P.click('#btnSettings'); await P.waitForSelector('#stClear', { timeout: 4000 }); await P.waitForTimeout(300);
+    await P.click('#stClear'); await P.click('#sheetHost button:text-is("Save profile")'); await P.waitForTimeout(900);
+    st = await S();
+    check('S12 removing the main picture leaves the member with no picture', (st['avatars/uidA'] || {}).photo === null);
+  } catch (e) { check('S12 scenario completed', false, e.message.split('\n')[0]); await P.screenshot({ path: SHOTS + '/s12-error.png' }).catch(() => {}); }
+  check('S12 no page errors / console errors / CSP violations', h.problems.length === 0, h.problems.join(' || '));
+  await h.close();
+}
+
+// ---------- scenario 13: the old photo on the public profile is cleared when the member saves a new picture ----------
+{
+  const store = { ...seed(), 'users/uidA': { displayName: 'Alice', username: 'alice', status: '', bio: '', photo: GREEN } };
+  const h = await open({ accounts, store }); const P = h.page;
+  try {
+    await login(h, 'alice', 'pw-alice');
+    check('S13 before the migration the old users.photo is what the member sees (own avatar in the sidebar)', (await P.$$eval('#meAv img', ns => ns.map(n => n.getAttribute('src')))).includes(GREEN));
+    await P.click('#btnSettings'); await P.waitForSelector('#stFile2', { state: 'attached', timeout: 4000 }); await P.waitForTimeout(300);
+    await P.evaluate(async () => {   // only a SECOND picture: the legacy main picture must be carried over, not lost
+      const c = document.createElement('canvas'); c.width = 100; c.height = 100; c.getContext('2d').fillRect(0, 0, 100, 100);
+      const f = new File([await new Promise(r => c.toBlob(r, 'image/png'))], 'b.png', { type: 'image/png' });
+      const dt = new DataTransfer(); dt.items.add(f); const i = document.querySelector('#stFile2'); i.files = dt.files; i.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await P.waitForTimeout(400); await P.click('#sheetHost button:text-is("Save profile")'); await P.waitForTimeout(900);
+    const st = await P.evaluate(() => Object.fromEntries(globalThis.__FB.store));
+    check('S13 the legacy main picture is carried into avatars/{uid} when only a second picture is added', (st['avatars/uidA'] || {}).photo === GREEN && typeof (st['avatars/uidA'] || {}).photo2 === 'string', JSON.stringify(Object.keys(st['avatars/uidA'] || {})));
+    check('S13 the same save clears the old users.photo', st['users/uidA'].photo === null, String(st['users/uidA'].photo).slice(0, 30));
+  } catch (e) { check('S13 scenario completed', false, e.message.split('\n')[0]); await P.screenshot({ path: SHOTS + '/s13-error.png' }).catch(() => {}); }
+  check('S13 no page errors / console errors / CSP violations', h.problems.length === 0, h.problems.join(' || '));
   await h.close();
 }
 

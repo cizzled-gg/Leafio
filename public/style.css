@@ -188,6 +188,10 @@ textarea.inp{resize:vertical;min-height:70px;line-height:1.55;}
 .av.xl{width:96px;height:96px;font-size:36px;}
 .av.xl .dot{width:23px;height:23px;border-width:5px;}
 .av.sm{width:26px;height:26px;font-size:11px;}
+.av.has2{isolation:isolate;}                       /* new stacking context so the second picture can sit BEHIND the main one */
+.av .av2{position:absolute;z-index:-1;width:76%;height:76%;right:-30%;top:-2%;border-radius:50%;overflow:hidden;background:var(--bg-4);border:3px solid var(--bg-1);}
+.av.lg.has2{margin-right:26px;}                    /* room for the peek so it does not touch the buttons beside the Settings preview */
+.av .av2 img{width:100%;height:100%;object-fit:cover;display:block;border-radius:50%;}
 #me-bar{
   flex:none;display:flex;align-items:center;gap:10px;padding:9px 12px;
   border-top:1px solid var(--hair);background:rgba(0,0,0,.24);
@@ -419,11 +423,16 @@ textarea.inp{resize:vertical;min-height:70px;line-height:1.55;}
 
 /* emoji picker */
 #emoji{
-  position:fixed;z-index:60;display:none;width:294px;max-height:262px;overflow-y:auto;
-  background:var(--bg-3);border:1px solid var(--hair-2);border-radius:14px;padding:9px;
+  position:fixed;z-index:60;display:none;width:294px;max-height:262px;
+  background:var(--bg-3);border:1px solid var(--hair-2);border-radius:14px;padding:6px 9px 9px;
   box-shadow:var(--shadow-3);
 }
-#emoji.on{display:block;}
+#emoji.on{display:flex;flex-direction:column;}
+#emoji .etabs{display:flex;gap:1px;padding:0 0 5px;border-bottom:1px solid var(--hair-2);flex:none;}
+#emoji .etabs button{flex:1;height:28px;border-radius:7px;font-size:15px;line-height:1;opacity:.6;}
+#emoji .etabs button.on{opacity:1;background:var(--glass-2);}
+#emoji .etabs button:hover{opacity:1;}
+#emoji .ebody{overflow-y:auto;overscroll-behavior:contain;flex:1;min-height:0;}
 #emoji .eg{display:grid;grid-template-columns:repeat(8,1fr);gap:2px;}
 #emoji .eg button{height:31px;border-radius:7px;font-size:18px;}
 #emoji .eg button:hover{background:var(--glass-2);}

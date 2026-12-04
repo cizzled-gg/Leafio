@@ -117,6 +117,21 @@ export function safePhoto(s) {
   return /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(s) ? s : null;
 }
 
+/** One member's pictures, as stored in avatars/{uid} ({photo, photo2}). `data` is the document's data, or null when the document
+    is missing. Every value goes through safePhoto, so a hostile document can never put a URL or script into an <img>. */
+export function cleanAvatarDoc(data) {
+  const d = data && typeof data === 'object' && !Array.isArray(data) ? data : null;
+  return { photo: d ? safePhoto(d.photo) : null, photo2: d ? safePhoto(d.photo2) : null, has: !!d };
+}
+
+/** What to draw for a member. `entry` is cleanAvatarDoc()'s result, or undefined while the document is still being fetched;
+    `legacy` is the old users.photo. Until a member has an avatars document, their old profile photo keeps showing, so nothing
+    changes for anyone before the migration has run. Once the document exists it is the only source (a removed picture stays removed). */
+export function resolveAvatar(entry, legacy) {
+  if (entry && entry.has) return { photo: safePhoto(entry.photo), photo2: safePhoto(entry.photo2) };
+  return { photo: safePhoto(legacy), photo2: null };
+}
+
 /* ---------- reply reference ---------- */
 /** A reply carries only the id and author of the quoted message, never its text, so deleting the original
     really removes it. The preview is looked up at render time. */

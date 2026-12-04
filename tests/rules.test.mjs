@@ -434,6 +434,41 @@ test('config/rating is the one document readable without signing in; nobody writ
   await assertFails(getDoc(doc(anon, 'config', 'theme')));                                  // the rest of config stays members-only
 });
 
+test('avatars: members read ONE document by id, nobody lists them; only the owner writes; inline JPEG or null, never a URL', async () => {
+  const jpg = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA==';
+  const mine = (d = {}) => ({ photo: jpg, photo2: null, updatedAt: serverTimestamp(), ...d });
+  await assertSucceeds(setDoc(doc(asA(), 'avatars', A), mine()));                                       // create
+  await assertSucceeds(setDoc(doc(asA(), 'avatars', A), mine({ photo2: jpg })));                         // replace: two pictures
+  await assertSucceeds(setDoc(doc(asA(), 'avatars', A), mine({ photo: null, photo2: null })));           // remove both
+  await assertSucceeds(setDoc(doc(asA(), 'avatars', A), { photo: jpg, updatedAt: serverTimestamp() }));  // photo2 may be absent
+  // reading: any member, by id; the collection cannot be listed (that would stream every picture to anyone again)
+  await assertSucceeds(getDoc(doc(asB(), 'avatars', A)));
+  await assertSucceeds(getDoc(doc(asB(), 'avatars', C)));                                               // a member with no document yet: allowed, just empty
+  await assertFails(getDocs(collection(asB(), 'avatars')));
+  await assertFails(getDoc(doc(stranger(), 'avatars', A)));                                             // no member claim
+  await assertFails(getDoc(doc(env.unauthenticatedContext().firestore(), 'avatars', A)));
+  // writing someone else's, or shaping it wrongly
+  await assertFails(setDoc(doc(asM(), 'avatars', A), mine()));                                          // another member
+  await assertFails(setDoc(doc(stranger(), 'avatars', 'uidX'), mine()));                                // no member claim
+  await assertFails(setDoc(doc(asA(), 'avatars', A), mine({ photo: 'https://evil.example/pixel.png' })));   // tracking pixel
+  await assertFails(setDoc(doc(asA(), 'avatars', A), mine({ photo2: 'https://evil.example/pixel.png' })));
+  await assertFails(setDoc(doc(asA(), 'avatars', A), mine({ photo: 'javascript:alert(1)' })));
+  await assertFails(setDoc(doc(asA(), 'avatars', A), mine({ photo: 'data:image/svg+xml;base64,PHN2Zz4=' }))); // not a JPEG
+  await assertFails(setDoc(doc(asA(), 'avatars', A), mine({ photo: 'data:image/jpeg;base64,' + 'A'.repeat(70000) })));  // over the cap
+  await assertFails(setDoc(doc(asA(), 'avatars', A), mine({ photo2: 'data:image/jpeg;base64,' + 'A'.repeat(70000) })));
+  await assertFails(setDoc(doc(asA(), 'avatars', A), mine({ photo: 5 })));
+  await assertFails(setDoc(doc(asA(), 'avatars', A), mine({ photo3: jpg })));                            // unknown key
+  await assertFails(setDoc(doc(asA(), 'avatars', A), mine({ updatedAt: Timestamp.now() })));             // client clock
+  await assertFails(setDoc(doc(asA(), 'avatars', A), { photo: jpg }));                                  // no timestamp
+  await assertFails(deleteDoc(doc(asA(), 'avatars', A)));                                               // clearing = writing nulls, never delete
+  // a member's other documents are unaffected: the profile may still be cleared of its legacy photo, and still refuses a URL
+  await assertSucceeds(updateDoc(doc(asA(), 'users', A), { photo: null }));
+  await assertFails(updateDoc(doc(asA(), 'users', A), { photo2: jpg }));                                // the second picture lives only in avatars/
+  // both writes in ONE batch (what the page does on "Save profile")
+  const dbA = asA(), b = writeBatch(dbA); b.set(doc(dbA, 'avatars', A), mine({ photo2: jpg })); b.update(doc(dbA, 'users', A), { photo: null, bio: 'new' });
+  await assertSucceeds(b.commit());
+});
+
 test('everything not listed is denied', async () => {
   await assertFails(setDoc(doc(asA(), 'whatever', 'x'), { a: 1 }));
   await assertFails(getDoc(doc(asA(), 'whatever', 'x')));

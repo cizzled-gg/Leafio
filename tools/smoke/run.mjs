@@ -12,7 +12,9 @@ const fake = (name='x') => new Proxy(function(){}, {
   get:(t,k)=> k===Symbol.toPrimitive ? ()=>'' : k==='length' ? 0 : k===Symbol.iterator ? function*(){} : k==='then' ? undefined : fake(String(k)),
   set:()=>true, apply:()=>fake(name+'()'), construct:()=>fake(name+'new'), has:()=>true });
 const calls=[];
-const fn = n => (...a)=>{ calls.push(n); return fake(n); };
+// the SDK's async calls return real promises (the page chains .then on getDoc), so the stand-ins must too
+const ASYNC = new Set(['getDoc','getDocs','setDoc','updateDoc','addDoc','deleteDoc']);
+const fn = n => (...a)=>{ calls.push(n); return ASYNC.has(n) ? Promise.resolve(fake(n)) : fake(n); };
 const names = new Proxy({}, { get:(t,k)=> k==='initializeApp'? ()=>fake('app') : k==='onAuthStateChanged' ? (a,cb)=>{ setTimeout(()=>cb(process.env.SMOKE_USER ? {uid:'uidA', email:'a@wire.local', getIdTokenResult: async()=>({claims:{member:true}})} : null),0); return ()=>{}; } : k==='initializeAuth' ? ()=>({currentUser:null}) : k==='getFirestore' ? ()=>fake('db') : k==='serverTimestamp' ? ()=>'TS' : k==='Timestamp' ? {now:()=>({toMillis:()=>Date.now()}), fromMillis:m=>({toMillis:()=>m})} : fn(String(k)) });
 globalThis.__fb = names;
 const el = () => fake('el');

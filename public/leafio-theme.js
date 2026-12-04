@@ -2,7 +2,7 @@
    The page maps it to CSS custom properties through the CSSOM, so no style string from the database is ever parsed.
    Pure (no DOM) so it is unit-tested. */
 export const PRESETS = {
-  default:  { label: 'Foxie (default)', vars: {} },
+  default:  { label: 'Leafio (default)', vars: {} },
   midnight: { label: 'Midnight', vars: { '--bg-0': '#04060D', '--bg-1': '#080B16', '--bg-2': '#0D1222', '--bg-3': '#131A30', '--bg-4': '#1A2340', '--amber': '#6E9BFF', '--amber-2': '#4F7FE0' } },
   forest:   { label: 'Forest', vars: { '--bg-0': '#060B08', '--bg-1': '#0A120D', '--bg-2': '#0F1A13', '--bg-3': '#15231A', '--bg-4': '#1C2E22', '--amber': '#6FCF97', '--amber-2': '#4FB37A' } },
   plum:     { label: 'Plum', vars: { '--bg-0': '#0C060C', '--bg-1': '#130A14', '--bg-2': '#1B0F1D', '--bg-3': '#251428', '--bg-4': '#301A34', '--amber': '#E58BD0', '--amber-2': '#C86BB4' } },

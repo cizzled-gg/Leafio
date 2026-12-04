@@ -26,25 +26,25 @@ async function probe(port, extra = []) {
   const rows = JSON.parse(out); const by = Object.fromEntries(rows.map(r => [r.id, r]));
   return { rows, by, code };
 }
-const D_CHECKS = ['D2', 'D3', 'D4', 'D5', 'D6', 'D7', 'D8', 'D9', 'D10', 'D11', 'D12', 'D13', 'D14', 'D15', 'D16', 'D17', 'D18', 'D19', 'D20', 'D21', 'D22', 'D23', 'D24'];
+const D_CHECKS = ['D2', 'D3', 'D4', 'D5', 'D6', 'D7', 'D8', 'D9', 'D10', 'D11', 'D12', 'D13', 'D14', 'D15', 'D16', 'D17', 'D18', 'D19', 'D20', 'D21', 'D22', 'D23', 'D24', 'D26', 'D27', 'D28'];
 
 test('secure server: every hostile-member check is refused, every positive control is accepted, exit 0', async () => {
   const r = await withMock('secure', p => probe(p));
   assert.equal(r.code, 0, JSON.stringify(r.rows.filter(x => x.verdict === 'FAIL')));
-  for (const id of ['D0d', 'D20a', 'D23c', 'D23a', ...D_CHECKS]) assert.equal(r.by[id] && r.by[id].verdict, 'PASS', id + ': ' + JSON.stringify(r.by[id]));
+  for (const id of ['D0d', 'D20a', 'D23c', 'D23a', 'D26a', ...D_CHECKS]) assert.equal(r.by[id] && r.by[id].verdict, 'PASS', id + ': ' + JSON.stringify(r.by[id]));
   assert.equal(r.by.D25.verdict, 'INFO');
 });
 
-test('leaky server: the probe FAILS on the new surface (pins, profilePrivate, theme, edits) and on the old', async () => {
+test('leaky server: the probe FAILS on the new surface (pins, profilePrivate, theme, edits, avatars) and on the old', async () => {
   const r = await withMock('leaky', p => probe(p));
   assert.equal(r.code, 1);
-  for (const id of ['D3', 'D4', 'D5', 'D7', 'D11', 'D12', 'D15', 'D17', 'D19', 'D20', 'D21', 'D22', 'D23', 'D24']) assert.equal(r.by[id] && r.by[id].verdict, 'FAIL', id + ': ' + JSON.stringify(r.by[id]));
+  for (const id of ['D3', 'D4', 'D5', 'D7', 'D11', 'D12', 'D15', 'D17', 'D19', 'D20', 'D21', 'D22', 'D23', 'D24', 'D26', 'D27', 'D28']) assert.equal(r.by[id] && r.by[id].verdict, 'FAIL', id + ': ' + JSON.stringify(r.by[id]));
 });
 
 test('if the positive control is refused the probe does NOT report passes: it stops with INCONCLUSIVE', async () => {
   const r = await withMock('nocommit', p => probe(p));
   assert.equal(r.by.D0d.verdict, 'INCONCLUSIVE');
-  assert.ok(!r.rows.some(x => ['D4', 'D19', 'D23', 'D24'].includes(x.id)), 'attack checks must not run (and cannot pass) without a working positive control');
+  assert.ok(!r.rows.some(x => ['D4', 'D19', 'D23', 'D24', 'D26', 'D27'].includes(x.id)), 'attack checks must not run (and cannot pass) without a working positive control');
   assert.equal(r.code, 0);
 });
 

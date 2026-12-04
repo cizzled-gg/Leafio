@@ -1,7 +1,7 @@
 // node --test tests/safe.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { renderRich, cleanRuns, safeFileUrl, cleanFile, safePhoto, cleanEnvelope, cleanQuote, extractRuns, esc } from '../public/leafio-safe.js';
+import { renderRich, cleanRuns, safeFileUrl, cleanFile, safePhoto, cleanEnvelope, cleanQuote, extractRuns, esc, cleanAvatarDoc, resolveAvatar } from '../public/leafio-safe.js';
 
 test('plain text is escaped', () => {
   assert.equal(renderRich('<img src=x onerror=alert(1)>', null), '&lt;img src=x onerror=alert(1)&gt;');
@@ -188,4 +188,35 @@ test('cleanRating keeps 0-5, one decimal, a count and a short label; drops every
   assert.equal(cleanRating({ value: 3, count: -1 }).count, null);
   assert.equal(cleanRating({ value: 3, count: 1.5 }).count, null);
   for (const bad of [null, 4, 'x', [], {}, { value: '4' }, { value: 5.1 }, { value: -0.1 }, { value: NaN }, { value: Infinity }]) assert.equal(cleanRating(bad), null, JSON.stringify(bad));
+});
+
+/* ---------- avatars/{uid}: cleanAvatarDoc + resolveAvatar ---------- */
+const J1 = 'data:image/jpeg;base64,/9j/4AAQSkZJRg==', J2 = 'data:image/jpeg;base64,/9j/4AAQSkZJRh==';
+
+test('cleanAvatarDoc keeps two inline JPEGs and nothing else', () => {
+  assert.deepEqual(cleanAvatarDoc({ photo: J1, photo2: J2, updatedAt: 1, extra: 'x' }), { photo: J1, photo2: J2, has: true });
+  assert.deepEqual(cleanAvatarDoc({ photo: J1 }), { photo: J1, photo2: null, has: true });
+});
+
+test('cleanAvatarDoc refuses URLs, scripts, other image types and oversized values', () => {
+  const bad = ['https://evil.example/p.png', 'javascript:alert(1)', 'data:image/svg+xml;base64,PHN2Zz4=', 'data:text/html;base64,PGI+', J1 + '"onerror="x', 'data:image/jpeg;base64,' + 'A'.repeat(70000), 5, {}, []];
+  for (const b of bad) assert.deepEqual(cleanAvatarDoc({ photo: b, photo2: b }), { photo: null, photo2: null, has: true }, String(b).slice(0, 40));
+});
+
+test('cleanAvatarDoc: a missing document is "has: false", a non-object is treated as missing', () => {
+  for (const d of [null, undefined, 'str', 7, []]) assert.deepEqual(cleanAvatarDoc(d), { photo: null, photo2: null, has: false });
+  assert.equal(cleanAvatarDoc({}).has, true);                    // an existing but empty document still counts as the member's choice
+});
+
+test('resolveAvatar: while loading, or without an avatars document, the legacy users.photo is shown (no second picture)', () => {
+  assert.deepEqual(resolveAvatar(undefined, J1), { photo: J1, photo2: null });
+  assert.deepEqual(resolveAvatar(cleanAvatarDoc(null), J1), { photo: J1, photo2: null });
+  assert.deepEqual(resolveAvatar({ photo: null, photo2: null, has: false, failed: true }, J1), { photo: J1, photo2: null });
+  assert.deepEqual(resolveAvatar(undefined, 'https://evil.example/p.png'), { photo: null, photo2: null });
+});
+
+test('resolveAvatar: once the avatars document exists it is the only source, so a removed picture stays removed', () => {
+  assert.deepEqual(resolveAvatar(cleanAvatarDoc({ photo: J2, photo2: J1 }), J1), { photo: J2, photo2: J1 });
+  assert.deepEqual(resolveAvatar(cleanAvatarDoc({ photo: null, photo2: null }), J1), { photo: null, photo2: null });
+  assert.deepEqual(resolveAvatar(cleanAvatarDoc({ photo2: J2 }), J1), { photo: null, photo2: J2 });
 });

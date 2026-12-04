@@ -20,13 +20,14 @@
 //   npm install
 //   node create-user.js add alice "a long passphrase"
 //   node create-user.js list
-//   node create-user.js passwd alice "a new passphrase"   (also resets their DM key)
-//   node create-user.js reset-key alice                   (new DM key, password unchanged)
+//   node create-user.js passwd alice "a new passphrase" --yes   (also resets their DM key: old DMs are lost; --yes is required)
+//   node create-user.js reset-key alice --yes                   (new DM key, password unchanged; old DMs are lost; --yes is required)
 //   node create-user.js disable alice / enable alice      (revocation switch, signs them out everywhere)
 //   node create-user.js remove alice
 //   node create-user.js migrate        <- run ONCE if you had accounts from the old script
 //   node create-user.js migrate-keys   <- run ONCE after deploying the hardened rules (see docs/CHANGES.md)
 //   node create-user.js migrate-members <- run ONCE: gives every existing account the `member` claim the rules now require
+//   node create-user.js migrate-avatars [strip]   <- Mk 2.5: copy users/{uid}.photo into avatars/{uid}; `strip` then removes the old copy
 //   node create-user.js flag leafio off "Maintenance until 18:00"   (remote switch read by the game; `on` re-enables)
 //   node create-user.js link alice bob / unlink alice bob            (mutual follow without the request dance: for test accounts)
 
@@ -35,6 +36,7 @@ import { initializeApp, cert } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { getFirestore, FieldValue } from 'firebase-admin/firestore';
 import { PRESET_IDS, accentOk, BACKGROUND_IDS } from './public/leafio-theme.js';
+import { safePhoto } from './public/leafio-safe.js';
 
 function loadCredential() {
   if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON_V2) {
@@ -46,7 +48,7 @@ function loadCredential() {
   const filePath = new URL('./serviceAccountKey.json', import.meta.url);
   if (existsSync(filePath)) return JSON.parse(readFileSync(filePath));
   console.error(
-    'No credential found. Set the FIREBASE_SERVICE_ACCOUNT_JSON_v2 Codespaces secret ' +
+    'No credential found. Set the FIREBASE_SERVICE_ACCOUNT_JSON_V2 Codespaces secret ' +
     '(recommended) or place serviceAccountKey.json next to this script. ' +
     'See the comment block at the top of this file.'
   );
@@ -124,9 +126,19 @@ async function addUser(handle, password) {
   console.log('after that you will no longer know it, which is the point.');
 }
 
+// v1.6.0 (R2): two commands make a person's old DMs permanently unreadable. They now stop first and say so; --yes at the end confirms.
+function confirmLoss(what, handle) {
+  if (process.argv.includes('--yes')) return true;
+  console.error(`STOP: ${what} for @${handle} makes their existing encrypted DMs permanently unreadable (no recovery exists),`);
+  console.error('and their contacts will see a "key changed" warning. The #everyone channel is unaffected. Nothing was changed.');
+  console.error('To go ahead, run the same command again with  --yes  at the end.');
+  process.exit(1);
+}
+
 async function setPassword(handle, password) {
   const h = clean(handle);
   if (!password || password.length < MIN_PASSWORD) { console.error(`Password must be at least ${MIN_PASSWORD} characters.`); process.exit(1); }
+  confirmLoss('Resetting the password', h);
   const uid = await uidOf(h);
   await auth.updateUser(uid, { password });
   await auth.revokeRefreshTokens(uid);          // signs the old password out of every device
@@ -139,6 +151,7 @@ async function setPassword(handle, password) {
 
 async function resetKey(handle) {
   const h = clean(handle);
+  confirmLoss('Resetting the DM key', h);
   await resetIdentity(await uidOf(h));
   console.log(`DM key reset for @${h}. A new one is created at their next login; contacts see a "key changed" warning.`);
 }
@@ -288,6 +301,39 @@ async function migratePrivateLinks() {
   console.log('Until now every signed-in member could read those links, whatever the setting said.');
 }
 
+// Pictures moved out of the world-readable profile (Mk 2.5): users/{uid}.photo -> avatars/{uid}.photo. Two steps, both safe to repeat.
+//   migrate-avatars          copies each old picture into avatars/{uid}. Never overwrites an avatars document that already exists.
+//   migrate-avatars strip    removes users/{uid}.photo, but ONLY where avatars/{uid} exists (that document is what the page shows
+//                            once it exists, so nothing is lost). Run it after everybody has loaded the new page.
+async function migrateAvatars(mode) {
+  if (mode && mode !== 'strip') { console.error('Use: migrate-avatars   or   migrate-avatars strip'); process.exit(1); }
+  const snap = await db.collection('users').get();
+  let copied = 0, kept = 0, skipped = 0, stripped = 0, notYet = 0;
+  for (const d of snap.docs) {
+    const old = d.data().photo;
+    if (old === undefined || old === null) continue;
+    const who = '@' + (d.data().username || d.id);
+    const ref = db.collection('avatars').doc(d.id);
+    const cur = await ref.get();
+    if (!mode) {
+      if (cur.exists) { kept++; continue; }
+      if (safePhoto(old) === null) { console.log(`  skipped ${who}: the old picture is not an inline JPEG of the allowed size`); skipped++; continue; }
+      await ref.set({ photo: old, photo2: null, updatedAt: new Date() });
+      copied++;
+    } else {
+      if (!cur.exists) { console.log(`  kept ${who}: no avatars document yet (run migrate-avatars first)`); notYet++; continue; }
+      await d.ref.update({ photo: FieldValue.delete() });
+      stripped++;
+    }
+  }
+  if (!mode) {
+    console.log(`Copied ${copied} picture(s) into avatars/. Left ${kept} alone (already there). Skipped ${skipped} invalid.`);
+    console.log('Nothing was removed. When every member has loaded the new page, run: node create-user.js migrate-avatars strip');
+  } else {
+    console.log(`Removed the old picture from ${stripped} profile(s); ${notYet} kept because they have no avatars document yet.`);
+  }
+}
+
 // Owner-wide theme: `theme global <preset> [#accent] [forced]` (forced overrides everybody's own choice), `theme clear`.
 async function setGlobalTheme(sub, preset, accent, forced) {
   const ref = db.collection('config').doc('theme');
@@ -327,6 +373,7 @@ const run = {
   unlink:       () => link(a, b, false),
   add:          () => addUser(a, b),
   'migrate-members': () => migrateMembers(),
+  'migrate-avatars': () => migrateAvatars(a),
   passwd:       () => setPassword(a, b),
   'reset-key':  () => resetKey(a),
   disable:      () => setDisabled(a, true),
@@ -341,8 +388,8 @@ if (!run) {
   console.log([
     'Usage:',
     '  node create-user.js add <handle> <password>',
-    '  node create-user.js passwd <handle> <newpassword>   (also resets their DM key: history is lost)',
-    '  node create-user.js reset-key <handle>               (new DM key, password unchanged)',
+    '  node create-user.js passwd <handle> <newpassword> --yes   (also resets their DM key: history is lost; --yes is required)',
+    '  node create-user.js reset-key <handle> --yes         (new DM key, password unchanged; history is lost; --yes is required)',
     '  node create-user.js disable <handle> | enable <handle>',
     '  node create-user.js remove <handle>',
     '  node create-user.js list',
@@ -353,6 +400,7 @@ if (!run) {
     '  node create-user.js mod add|remove <handle>          (moderators can pin in #everyone)',
     '  node create-user.js theme global <preset> [#rrggbb] [forced] | theme bg <dusk|aurora|ember|grid|none> | theme clear   (owner-wide theme / thread background)',
     '  node create-user.js rating set <0-5> [count] [label] | rating clear   (rating shown on the login screen; public)',
+    '  node create-user.js migrate-avatars [strip]          (v1.5: copy profile pictures into avatars/; "strip" then removes the old copies)',
     '  node create-user.js migrate-private-links            (run once: moves "mutuals only" game links to the private record)',
     '  node create-user.js link <handle> <handle> | unlink <handle> <handle>   (mutual follow for test accounts)'
   ].join('\n'));

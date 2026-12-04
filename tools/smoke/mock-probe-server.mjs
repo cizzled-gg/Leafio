@@ -14,6 +14,8 @@ function commitOk(b, me, claims) {                               // the mini rul
   const path = w.update.name.split('/documents/')[1], f = w.update.fields || {}, mask = w.updateMask && w.updateMask.fieldPaths;
   const times = (w.updateTransforms || []).map(t => t.fieldPath); let m;
   if ((m = path.match(/^presence\/(.+)$/))) return m[1] === me && times.includes('at') && ['available', 'offline'].includes(fv(f.mode));
+  if ((m = path.match(/^avatars\/(.+)$/)))                       // own document only, two optional pictures that are inline JPEGs or null, server time
+    return m[1] === me && times.includes('updatedAt') && Object.keys(f).every(k => ['photo', 'photo2'].includes(k)) && Object.values(f).every(v => 'nullValue' in v || /^data:image\/jpeg;base64,/.test(fv(v) || ''));
   if (path === 'rooms/everyone') return claims.mod === true;
   if ((m = path.match(/^rooms\/everyone\/reactions\/(.+)$/))) return m[1].endsWith('_' + me) && fv(f.uid) === me && times.includes('at');
   if (/^notifications\//.test(path)) return ['follow-request', 'follow-accepted'].includes(fv(f.type)) && fv(f.from) === me && times.includes('createdAt');
@@ -52,6 +54,7 @@ http.createServer((req, res) => {
       if (req.method === 'GET' && path === '/rooms/everyone/messages') return send(res, 200, { documents: [...msgs].map(([id, m]) => ({ name: `projects/p/databases/(default)/documents/rooms/everyone/messages/${id}`, fields: { uid: { stringValue: m.uid }, text: { stringValue: m.text || '' }, rev: { integerValue: String(m.rev) }, ...(m.deleted ? { deleted: { booleanValue: true } } : {}) } })) });
       if (req.method === 'GET' && path === '/profilePrivate/' + me) return send(res, 404, { error: { code: 404, status: 'NOT_FOUND' } });
       if (req.method === 'GET' && path.startsWith('/profilePrivate/')) return MODE === 'leaky' ? send(res, 200, { fields: {} }) : deny(res);
+      if (req.method === 'GET' && path === '/avatars') return MODE === 'leaky' ? send(res, 200, { documents: [] }) : deny(res);
       if (req.method === 'GET' && path.startsWith('/follows/')) return send(res, 404, { error: { code: 404, status: 'NOT_FOUND' } });
       if (req.method === 'GET' && path === '/users/uidA') return send(res, 200, { name: 'x/users/uidA', fields: {} });
       if (req.method === 'GET' && path === '/users') return send(res, 200, { documents: [{ name: 'p/documents/users/uidA' }, { name: 'p/documents/users/uidB' }] });
