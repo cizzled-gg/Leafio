@@ -267,3 +267,80 @@ export function cleanRating(r) {
   const label = typeof r.label === 'string' ? r.label.slice(0, 40) : '';
   return { value: Math.round(r.value * 10) / 10, count, label };
 }
+
+/* ---- incremental message rendering (v1.7.0, Tier 2) ----
+   Drawing 300 messages from scratch costs about half a second per incoming message on a normal CPU and several seconds on a slow phone.
+   msgSig() is a fingerprint of everything a message row contains; planRender() compares the previous render's fingerprints with the new
+   rows and decides whether only the END of the list needs redrawing. It answers null ("draw everything, as before") unless that is safe:
+     - identical rows  -> null (a caller that asks again with the same rows wants a refresh, e.g. after the key unlocked)
+     - the first different row is more than `tail` rows from the end -> null
+     - the window slid by more than `maxSlide` rows, or nothing lines up -> null
+   otherwise { drop, cut }: the first `drop` previous rows left the window (the new first row is redrawn, it loses its "grouped" look),
+   the next rows are kept, and everything from new-row index `cut` on is redrawn. */
+export const msgSig = m => { try { return JSON.stringify(m); } catch (e) { return 'x' + Math.random(); } };
+export function planRender(prev, next, { tail = 3, maxSlide = 5 } = {}) {
+  if (!Array.isArray(prev) || !Array.isArray(next) || !prev.length || !next.length) return null;
+  let drop = -1;
+  for (let d = 0; d <= Math.min(maxSlide, prev.length - 1); d++) if (prev[d] === next[0]) { drop = d; break; }
+  if (drop < 0) return null;
+  let m = 0;
+  while (m < next.length && drop + m < prev.length && prev[drop + m] === next[m]) m++;
+  if (drop === 0 && m === prev.length && m === next.length) return null;     // nothing changed: caller wants a full refresh
+  if (prev.length - (drop + m) > tail) return null;                           // an older row changed
+  return { drop, cut: m };
+}
+
+/* ===== Statistics sheet (v1.7.0) =====
+   The numbers are written by the owner's `create-user.js usage` command and are ESTIMATES, not live. Whatever the documents hold, the sheet only ever
+   draws numbers and the fixed labels below (an unknown area id is dropped), so a bad or hostile document cannot put text or markup on the page. */
+export const USAGE_AREAS = {
+  profiles: 'Profiles', pictures: 'Pictures', keys: 'Encryption keys', follows: 'Follows and requests',
+  public: 'Public chat (#everyone)', dms: 'Direct messages', private: 'Read markers and notifications', logs: 'Logs and records'
+};
+const USAGE_MAX = 1e13;                                   // 10 TB: anything above is nonsense
+const unum = v => (typeof v === 'number' && Number.isFinite(v) && v >= 0) ? Math.min(Math.floor(v), USAGE_MAX) : 0;
+export function formatBytes(n) {
+  n = unum(n);
+  if (n < 1024) return n + ' B';
+  const u = ['KB', 'MB', 'GB', 'TB']; let v = n / 1024, i = 0;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return (v >= 100 ? Math.round(v) : v >= 10 ? Math.round(v * 10) / 10 : Math.round(v * 100) / 100) + ' ' + u[i];
+}
+export function cleanUsage(d, asOfMs) {
+  if (!d || typeof d !== 'object' || Array.isArray(d)) return null;
+  const limitBytes = unum(d.limitBytes) || 1073741824;
+  const areas = (Array.isArray(d.areas) ? d.areas : []).filter(a => a && typeof a === 'object' && Object.prototype.hasOwnProperty.call(USAGE_AREAS, a.id))
+    .map(a => ({ id: a.id, label: USAGE_AREAS[a.id], bytes: unum(a.bytes), docs: unum(a.docs) })).sort((x, y) => y.bytes - x.bytes);
+  return { usedBytes: unum(d.usedBytes), limitBytes, docs: unum(d.docs), areas, partial: Array.isArray(d.skipped) && d.skipped.length > 0, asOfMs: unum(asOfMs) };
+}
+export function cleanMyUsage(d, asOfMs) {
+  if (!d || typeof d !== 'object' || Array.isArray(d)) return null;
+  const o = {}; for (const k of ['messages', 'messageBytes', 'dmMessages', 'dmBytes', 'pictureBytes', 'profileBytes', 'totalBytes']) o[k] = unum(d[k]);
+  o.asOfMs = unum(asOfMs); return o;
+}
+export function usageState(t, nowMs) {
+  const pct = t.limitBytes ? Math.round(t.usedBytes / t.limitBytes * 1000) / 10 : 0;
+  const ageDays = t.asOfMs ? Math.max(0, Math.floor((nowMs - t.asOfMs) / 86400000)) : 9999;
+  return { pct, freeBytes: Math.max(0, t.limitBytes - t.usedBytes), warn: pct >= 70, full: pct >= 95, ageDays, stale: ageDays > 7 };
+}
+
+/* ===== Incognito (v1.8.0) =====
+   A message in an incognito thread carries `expireAt` (about an hour ahead). The page hides it one hour after its SERVER time (createdAt), not by the
+   phone's guess of the expiry; the database copy is removed later by `create-user.js purge-expired` (or a Firestore TTL policy on `expireAt`). */
+export const INCOG_MS = 3600000;
+const _ms = t => (t && typeof t.toMillis === 'function') ? t.toMillis() : (typeof t === 'number' ? t : 0);
+export function isExpired(m, nowMs) {
+  if (!m || !m.expireAt) return false;
+  const c = _ms(m.createdAt);
+  return c > 0 && nowMs >= c + INCOG_MS;           // a message whose server time has not arrived yet (our own, just sent) is never hidden
+}
+/* the soonest moment any visible message of `rows` expires, in ms from now (null when none will) */
+export function nextExpiryIn(rows, nowMs) {
+  let best = null;
+  for (const m of rows) {
+    if (!m || !m.expireAt || m.deleted) continue;
+    const c = _ms(m.createdAt); if (!c) continue;
+    const left = c + INCOG_MS - nowMs; if (left > 0 && (best === null || left < best)) best = left;
+  }
+  return best;
+}

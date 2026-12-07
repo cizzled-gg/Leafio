@@ -173,6 +173,7 @@ test('edits: author only, revision advances by exactly one, v3 for DMs, server t
   await assertFails(updateDoc(dm(asA()), e(1, { v: 2 })));                                 // must be v3
   await assertFails(updateDoc(dm(asA()), e(1, { editedAt: Timestamp.now() })));            // client clock
   await assertFails(updateDoc(dm(asA()), e(1, { uid: B })));                               // cannot re-attribute
+  await assertFails(updateDoc(dm(asA()), e(1, { iv: 'AAAA' })));                           // iv must be exactly 16 characters (v1.6.0; NEW, never run in the emulator)
   await assertFails(updateDoc(dm(asA()), e(1, { ct: ct(24001) })));
   await assertFails(updateDoc(dm(asA()), e(1, { text: 'plaintext sneaked in' })));
   await assertSucceeds(updateDoc(dm(asA()), e(1)));
@@ -467,6 +468,71 @@ test('avatars: members read ONE document by id, nobody lists them; only the owne
   // both writes in ONE batch (what the page does on "Save profile")
   const dbA = asA(), b = writeBatch(dbA); b.set(doc(dbA, 'avatars', A), mine({ photo2: jpg })); b.update(doc(dbA, 'users', A), { photo: null, bio: 'new' });
   await assertSucceeds(b.commit());
+});
+
+test('usage: a member reads ONLY their own numbers; nobody lists or writes; the totals in config/usage are readable by members', async () => {
+  await env.withSecurityRulesDisabled(async ctx => {
+    await setDoc(doc(ctx.firestore(), 'usage', A), { messages: 3, totalBytes: 100 });
+    await setDoc(doc(ctx.firestore(), 'config', 'usage'), { limitBytes: 1073741824, usedBytes: 1000 });
+  });
+  await assertSucceeds(getDoc(doc(asA(), 'usage', A)));                       // my own
+  await assertFails(getDoc(doc(asB(), 'usage', A)));                          // somebody else's
+  await assertFails(getDocs(collection(asA(), 'usage')));                     // no listing
+  await assertFails(setDoc(doc(asA(), 'usage', A), { messages: 0, totalBytes: 0 }));   // nobody writes from the app
+  await assertFails(updateDoc(doc(asA(), 'usage', A), { totalBytes: 0 }));
+  await assertFails(deleteDoc(doc(asA(), 'usage', A)));
+  await assertFails(getDoc(doc(stranger(), 'usage', A)));                     // no member claim
+  await assertSucceeds(getDoc(doc(asB(), 'config', 'usage')));                // the totals
+  await assertFails(setDoc(doc(asA(), 'config', 'usage'), { usedBytes: 0 }));
+});
+
+const asOwner = () => env.authenticatedContext('uidO', { email: 'o@wire.local', member: true, owner: true }).firestore();
+const diagDoc = (o = {}) => ({ k: 'f4ba8774', epk: { x: 'x'.repeat(43), y: 'y'.repeat(43) }, iv: 'AAAAAAAAAAAAAAAA', ct: ct(800), v: 1, at: serverTimestamp(), ...o });
+test('diag: a member can add a well-formed sealed report and nothing else; only the owner reads or deletes; nobody updates', async () => {
+  await assertSucceeds(setDoc(doc(asA(), 'diag', 'r1'), diagDoc()));
+  await assertFails(setDoc(doc(stranger(), 'diag', 'r2'), diagDoc()));                     // no member claim
+  await assertFails(setDoc(doc(asA(), 'diag', 'r3'), diagDoc({ uid: A })));                  // an account id must never be attached
+  await assertFails(setDoc(doc(asA(), 'diag', 'r4'), diagDoc({ handle: 'alice' })));         // nor a handle, nor any other field
+  await assertFails(setDoc(doc(asA(), 'diag', 'r5'), diagDoc({ v: 2 })));
+  await assertFails(setDoc(doc(asA(), 'diag', 'r6'), diagDoc({ ct: ct(1401) })));            // size cap
+  await assertFails(setDoc(doc(asA(), 'diag', 'r7'), diagDoc({ k: 'short' })));
+  await assertFails(setDoc(doc(asA(), 'diag', 'r8'), diagDoc({ at: Timestamp.fromMillis(1) })));   // the server stamps the time
+  await assertFails(setDoc(doc(asA(), 'diag', 'r9'), diagDoc({ epk: { x: 'x', y: 'y', d: 'secret' } })));
+  await assertFails(getDoc(doc(asA(), 'diag', 'r1')));                                        // a member cannot read, not even their own
+  await assertFails(getDocs(collection(asB(), 'diag')));
+  await assertFails(getDoc(doc(asMod(), 'diag', 'r1')));                                      // a moderator is not the owner
+  await assertSucceeds(getDoc(doc(asOwner(), 'diag', 'r1')));
+  await assertSucceeds(getDocs(collection(asOwner(), 'diag')));
+  await assertFails(updateDoc(doc(asOwner(), 'diag', 'r1'), { ct: 'x' }));
+  await assertFails(deleteDoc(doc(asA(), 'diag', 'r1')));
+  await assertSucceeds(deleteDoc(doc(asOwner(), 'diag', 'r1')));
+});
+test('userState accepts the diagOff switch as a boolean only', async () => {
+  await assertSucceeds(setDoc(doc(asA(), 'userState', A), { diagOff: true }, { merge: true }));
+  await assertFails(setDoc(doc(asA(), 'userState', A), { diagOff: 'yes' }, { merge: true }));
+});
+
+test('incognito: either person toggles it; while on, every message must carry an expiry about an hour away; nobody else can toggle', async () => {
+  const T = 'uidA_uidB';
+  await env.withSecurityRulesDisabled(async ctx => {
+    const db = ctx.firestore();
+    await setDoc(doc(db, 'follows', 'uidA_uidB'), { from: A, to: B }); await setDoc(doc(db, 'follows', 'uidB_uidA'), { from: B, to: A });
+    await setDoc(doc(db, 'dms', T), { participants: [A, B], lastMessageAt: Timestamp.now(), lastSender: A });
+  });
+  const inH = (m) => Timestamp.fromMillis(Date.now() + m * 60000);
+  const dm = (o = {}) => ({ uid: A, createdAt: serverTimestamp(), ct: 'QUJD', iv: 'AAAAAAAAAAAAAAAA', v: 2, ...o });
+  await assertSucceeds(setDoc(doc(asA(), 'dms', T, 'messages', 'n1'), dm()));                           // normal thread: no expiry needed
+  await assertSucceeds(setDoc(doc(asB(), 'dms', T), { participants: [A, B], incognito: true }, { merge: true }));   // the other person can switch it on
+  await assertFails(setDoc(doc(asM(), 'dms', T), { participants: [A, B], incognito: false }, { merge: true }));   // a third account cannot touch it
+  await assertFails(setDoc(doc(asA(), 'dms', T), { participants: [A, B], incognito: 'yes' }, { merge: true }));
+  await assertFails(setDoc(doc(asA(), 'dms', T, 'messages', 'n2'), dm()));                              // incognito: a message without an expiry is refused
+  await assertSucceeds(setDoc(doc(asA(), 'dms', T, 'messages', 'n3'), dm({ expireAt: inH(60) })));
+  await assertSucceeds(setDoc(doc(asA(), 'dms', T, 'messages', 'n4'), dm({ expireAt: inH(45) })));       // a phone clock 15 minutes slow is tolerated
+  await assertFails(setDoc(doc(asA(), 'dms', T, 'messages', 'n5'), dm({ expireAt: inH(10) })));          // too short: would hide messages at once
+  await assertFails(setDoc(doc(asA(), 'dms', T, 'messages', 'n6'), dm({ expireAt: inH(600) })));         // too far: not incognito any more
+  await assertFails(setDoc(doc(asA(), 'dms', T, 'messages', 'n7'), dm({ expireAt: 'soon' })));
+  await assertSucceeds(setDoc(doc(asA(), 'dms', T), { participants: [A, B], incognito: false }, { merge: true }));
+  await assertSucceeds(setDoc(doc(asA(), 'dms', T, 'messages', 'n8'), dm()));                           // off again
 });
 
 test('everything not listed is denied', async () => {

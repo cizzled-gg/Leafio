@@ -6,19 +6,22 @@ import {
 } from "https://www.gstatic.com/firebasejs/12.16.0/firebase-auth.js";
 import {
   getFirestore, collection, doc, getDoc, setDoc,
-  addDoc, updateDoc, deleteDoc, query, where, orderBy, limitToLast, limit,
+  addDoc, getDocs, updateDoc, deleteDoc, query, where, orderBy, limitToLast, limit,
   onSnapshot, serverTimestamp, deleteField, writeBatch, Timestamp, arrayUnion, arrayRemove
 } from "https://www.gstatic.com/firebasejs/12.16.0/firebase-firestore.js";
 import {
   fingerprintJwk, formatFingerprint, wrapPrivateJwk, unwrapPrivateJwk, importPrivate,
-  generateIdentity, deriveDmKeys, encryptDmV2, encryptDmV3, decryptDm
+  generateIdentity, deriveDmKeys, encryptDmV2, encryptDmV3, decryptDm,
+  sealToOwner, openSealed, parseOwnerSecret, validOwnerPub
 } from "./leafio-crypto.js";
+import { createDiag, scrubHost, describe as describeCode, readReport, groupReports, FLAG_ORDER } from "./leafio-diag.js";
 import {
   FONTS, fontStack, esc, renderRich, cleanFile, safePhoto, cleanEnvelope, cleanQuote, LIMITS,
-  cleanLinks, cleanAvail, availabilityText, cleanPoll, pollIsOpen, tallyVotes, cleanRating, POLL, cleanAvatarDoc, resolveAvatar,
+  isExpired, nextExpiryIn, INCOG_MS, cleanLinks, cleanAvail, availabilityText, cleanPoll, pollIsOpen, tallyVotes, cleanRating, POLL, cleanAvatarDoc, resolveAvatar, cleanUsage, cleanMyUsage, usageState, formatBytes,
   extractRuns as extractRunsFrom
 } from "./leafio-safe.js";
 import { QUICK, CATEGORIES, addRecent, isReactable } from "./leafio-emoji.js";
+import { msgSig, planRender } from "./leafio-safe.js";
 import { createIdleMonitor } from "./leafio-idle.js";
 import { PRESETS, ALL_VARS, BACKGROUNDS, cleanBg, cleanTheme, effectiveTheme, themeVars } from "./leafio-theme.js";
 
@@ -98,7 +101,7 @@ const IDB_NAME='foxie-keys', IDB_STORE='k';
 function idbOpen(){
   return new Promise((res,rej)=>{
     let rq;
-    try{ rq = indexedDB.open(IDB_NAME,1); }catch(e){ return rej(e); }
+    try{ rq = indexedDB.open(IDB_NAME,1); }catch(e){ D.err('idb.open', e); return rej(e); }
     rq.onupgradeneeded = () => { try{ rq.result.createObjectStore(IDB_STORE); }catch(e){} };
     rq.onsuccess = () => res(rq.result);
     rq.onerror = () => rej(rq.error);
@@ -109,21 +112,21 @@ async function idbPut(key,val){
     const d=await idbOpen();
     await new Promise((res,rej)=>{ const tx=d.transaction(IDB_STORE,'readwrite'); tx.objectStore(IDB_STORE).put(val,key); tx.oncomplete=res; tx.onerror=()=>rej(tx.error); });
     d.close();
-  }catch(e){ /* non-fatal: we simply re-prompt for the password */ }
+  }catch(e){ D.err('idb.put', e); /* non-fatal: we simply re-prompt for the password */ }
 }
 async function idbGet(key){
   try{
     const d=await idbOpen();
     const v=await new Promise((res,rej)=>{ const tx=d.transaction(IDB_STORE,'readonly'); const r=tx.objectStore(IDB_STORE).get(key); r.onsuccess=()=>res(r.result); r.onerror=()=>rej(r.error); });
     d.close(); return v;
-  }catch(e){ return undefined; }
+  }catch(e){ D.err('idb.get', e); return undefined; }
 }
 async function idbDel(key){
   try{
     const d=await idbOpen();
     await new Promise((res)=>{ const tx=d.transaction(IDB_STORE,'readwrite'); tx.objectStore(IDB_STORE).delete(key); tx.oncomplete=res; tx.onerror=res; });
     d.close();
-  }catch(e){}
+  }catch(e){ D.err('idb.del', e);}
 }
 
 /* ===================== E2EE (DMs only) =====================
@@ -139,6 +142,29 @@ async function idbDel(key){
      the user reviews the new fingerprint.
    ========================================================== */
 const SUBTLE = (globalThis.crypto && globalThis.crypto.subtle) ? globalThis.crypto.subtle : null;
+
+/* Diagnostics (v1.7.0, see leafio-diag.js): D.err('<site>', error) gives the problem a stable code. Reports are sealed to the owner's key and
+   never stored on this device. Before sign-in the codes are shown on the login screen instead (nothing can be written without an account). */
+const probe = f => { try{ return !!f(); }catch(_){ return false; } };
+const D = createDiag({
+  ua: navigator.userAgent, now: ()=>Date.now(), setTimer: (f,ms)=>setTimeout(f,ms), clearTimer: id=>clearTimeout(id),
+  flags: ()=>({ idb:probe(()=>window.indexedDB), subtle:!!SUBTLE, ls:probe(()=>localStorage.length>=0), ss:probe(()=>sessionStorage.length>=0),
+                cookie:probe(()=>navigator.cookieEnabled), secure:probe(()=>window.isSecureContext), framed:probe(()=>window.self!==window.top) }),
+  seal: sealToOwner,
+  send: env => addDoc(collection(db,'diag'), { ...env, v:1, at:serverTimestamp() }),
+  onChange: ()=>paintDiagCodes()
+});
+function paintDiagCodes(){
+  const n=document.getElementById('lgCodes'); if(!n) return;
+  const c=D.pending; n.hidden=!c.length;
+  n.textContent = c.length ? 'If this keeps happening, tell the owner: '+c.join(', ') : '';
+}
+window.addEventListener('error', ev=>{
+  if(/ResizeObserver/.test(String(ev.message||''))) return;
+  D.err('sys.error', ev.error, { h: ev.filename ? scrubHost(ev.filename) : null });
+});
+window.addEventListener('unhandledrejection', ev=>D.err('sys.rejection', ev.reason));
+document.addEventListener('securitypolicyviolation', ev=>D.err('sys.csp', null, { d: ev.effectiveDirective || ev.violatedDirective || null, h: scrubHost(ev.blockedURI) }));
 const MIN_PASSWORD = 12;
 
 /* ===================== app state ===================== */
@@ -147,7 +173,7 @@ const S = {
   priv:null, secret:null, shared:new Map(), keyAlerts:new Map(), renderTok:0,
   rxE:new Map(), rxD:new Map(), legacyRx:new Map(),
   presence:new Map(), stars:new Set(), replyTo:null, invisible:false, stateLoaded:false,
-  editing:null, sheetOpener:null, pollVotes:new Map(), pollSubs:new Map(), revSeen:new Map(), isMod:false, everyonePins:[], myPrivate:{links:[],avail:null}, themeGlobal:null,
+  editing:null, sheetOpener:null, pollVotes:new Map(), pollSubs:new Map(), revSeen:new Map(), isMod:false, isOwner:false, everyonePins:[], myPrivate:{links:[],avail:null}, themeGlobal:null,
   profiles:new Map(), avatars:new Map(),
   following:new Set(), followers:new Set(),
   reqIn:[], reqOut:[],
@@ -176,15 +202,19 @@ $('#loginForm').addEventListener('submit', async e=>{
     try{
       const hs = await getDoc(doc(db,'usernames',handle));
       if(hs.exists() && hs.data().loginEmail) loginEmail = hs.data().loginEmail;
-    }catch(_){ /* fall back to direct suffix */ }
+    }catch(_){ D.err('login.lookup', _); /* fall back to direct suffix */ }
     S.sessionPassword = pass;
     await signInWithEmailAndPassword(auth, loginEmail, pass);
     $('#lgPass').value='';
   }catch(err){
     S.sessionPassword=null;
+    const dcode = D.err('login.fail', err);
+    const blocked = err && err.code==='auth/network-request-failed';
     note.textContent = (err && err.code==='auth/too-many-requests')
       ? 'Too many attempts. Wait a few minutes and try again.'
+      : blocked ? 'Could not reach the sign-in service. Check your connection, or whether an extension, VPN or DNS filter blocks Google domains.'
       : 'That handle and password combination was not accepted.';
+    note.textContent += ' ('+dcode+')';
   }finally{ btn.disabled=false; }
 });
 
@@ -195,10 +225,11 @@ $('#btnLogout').addEventListener('click', async ()=>{
 
 /* One path for every sign-out (button and idle timer): go offline, forget the cached key, drop derived keys. */
 async function performLogout(){
+  try{ D.wipe(); }catch(_){}                      // reports waiting in memory are dropped on sign-out
   try{ await setPresence('offline'); }catch(_){}
   try{ await idbDel('priv:'+S.uid); }catch(_){}
   S.priv=null; S.shared.clear(); try{ _decCache.clear(); }catch(_){}
-  try{ await signOut(auth); }catch(_){}
+  try{ await signOut(auth); }catch(_){ D.err('session.signout', _);}
   location.reload();
 }
 function startIdleGuard(){
@@ -213,20 +244,23 @@ function startIdleGuard(){
 }
 
 onAuthStateChanged(auth, async user=>{
-  if(!user){ $('#login').style.display='flex'; $('#app').classList.remove('on'); paintRating(); return; }
+  if(!user){ D.wipe(); $('#login').style.display='flex'; $('#app').classList.remove('on'); S.isOwner=false; paintRating(); paintDiagCodes(); return; }
   // Only accounts the admin enabled carry the `member` claim. Unless "Enable create (sign-up)" is switched off in
   // Firebase Auth, ANYONE can register a user with the public API key; such an account must see and do nothing.
   // (The rules enforce the same claim; this is the friendly version of that refusal.)
-  let tr = await user.getIdTokenResult().catch(()=>null);
-  if(!tr || tr.claims.member!==true) tr = await user.getIdTokenResult(true).catch(()=>null);   // claim may have been added after this token was issued
+  let tr = await user.getIdTokenResult().catch(D.p('session.claims',null));
+  if(!tr || tr.claims.member!==true) tr = await user.getIdTokenResult(true).catch(D.p('session.claims',null));   // claim may have been added after this token was issued
   if(!tr || tr.claims.member!==true){
     S.sessionPassword = null;
-    await signOut(auth).catch(()=>{});
-    const n=$('#lgNote'); n.className='note err'; n.textContent='This account is not enabled for Leafio.';
+    await signOut(auth).catch(D.p('session.signout'));
+    const n=$('#lgNote'); n.className='note err'; n.textContent='This account is not enabled for Leafio. ('+D.err('session.claims', null, {cause:'LF-AUTH-004'})+')';
     $('#login').style.display='flex'; $('#app').classList.remove('on');
     return;
   }
   S.isMod = tr.claims.mod===true;                 // moderators are set by the admin script (claim `mod`)
+  S.isOwner = tr.claims.owner===true;             // the owner account (claim `owner`, set by the admin script) may read the diagnostic reports
+  D.setSignedIn(true);
+  getDoc(doc(db,'config','diagKey')).then(sn=>{ if(sn.exists() && validOwnerPub(sn.data())) D.setKey(sn.data()); }).catch(D.p('prf.stats'));
   S.uid = user.uid;
   $('#login').style.display='none';
   $('#app').classList.add('on');
@@ -279,7 +313,7 @@ async function loadSecret(meRef){
   try{
     const sn=await getDoc(doc(db,'userSecrets',S.uid));
     if(sn.exists() && sn.data().wrapped) wrapped=sn.data().wrapped;
-  }catch(e){ console.warn('userSecrets read', e.code); }
+  }catch(e){ D.err('key.secretRead', e); console.warn('userSecrets read', e.code); }
   if(!wrapped && S.me.wrappedPrivateKey){
     wrapped=S.me.wrappedPrivateKey;
     try{
@@ -289,7 +323,7 @@ async function loadSecret(meRef){
       await b.commit();
       delete S.me.wrappedPrivateKey;
       logLocal('crypto','Moved your wrapped key to a private record');
-    }catch(e){ console.warn('key migration', e.code); }
+    }catch(e){ D.err('key.migrate', e); console.warn('key migration', e.code); }
   }
   S.secret=wrapped;
   return wrapped;
@@ -315,7 +349,7 @@ async function upgradeWrapIfNeeded(jwk, password){
     await setDoc(doc(db,'userSecrets',S.uid), {wrapped:w, updatedAt:serverTimestamp()});
     S.secret=w;
     logLocal('crypto','Upgraded your key wrapping to v2');
-  }catch(e){ console.warn('wrap upgrade', e.code||e.message); }
+  }catch(e){ D.err('key.wrapUpgrade', e); console.warn('wrap upgrade', e.code||e.message); }
 }
 
 async function ensureIdentity(meRef){
@@ -348,7 +382,7 @@ async function ensureIdentity(meRef){
       await idbPut('priv:'+S.uid, S.priv);
       await upgradeWrapIfNeeded(jwk, S.sessionPassword);
       return;
-    }catch(e){ /* fall through to prompt */ }
+    }catch(e){ D.err('key.identity', e); /* fall through to prompt */ }
   }
   promptUnlock('Unlock your messages','unlock');
 }
@@ -434,7 +468,7 @@ function loadAvatar(uid, force=false){
   if(S.avatars.has(uid) && !force) return Promise.resolve();          // a failed read is remembered too: no retry loop on every redraw
   const p=getDoc(doc(db,'avatars',uid))
     .then(s=>{ S.avatars.set(uid, cleanAvatarDoc(s.exists() ? s.data() : null)); })
-    .catch(()=>{ if(!S.avatars.has(uid)) S.avatars.set(uid, {photo:null, photo2:null, has:false, failed:true}); })
+    .catch(e=>{ D.err('prf.avatar', e); if(!S.avatars.has(uid)) S.avatars.set(uid, {photo:null, photo2:null, has:false, failed:true}); })
     .finally(()=>{
       _avBusy.delete(uid); repaintAvatars(uid);
       if(uid===S.uid){ try{ scanProfilePrivacy(); }catch(_){} }
@@ -489,7 +523,7 @@ function paintMe(){
 /* Presence lives in its own document (presence/{uid}), not on the profile, so a heartbeat no longer re-sends
    the whole profile (with its avatar) to every client. */
 async function setPresence(mode){
-  try{ await setDoc(doc(db,'presence',S.uid), {mode, at:serverTimestamp()}); }catch(_){}
+  try{ await setDoc(doc(db,'presence',S.uid), {mode, at:serverTimestamp()}); }catch(_){ D.err('prs.write', _);}
 }
 let _prT=null;
 function watchPresence(){
@@ -571,7 +605,7 @@ function watchThreads(){
     snap=>{
       S.threads.clear();
       snap.forEach(d=>S.threads.set(d.id, {id:d.id, ...d.data()}));
-      renderDmList(); repaintPins();
+      renderDmList(); repaintPins(); paintIncognito();
     },
     err=>{ if(err.code!=='permission-denied') toast('Thread sync: '+err.code,'bad'); }
   );
@@ -591,6 +625,7 @@ function watchUserState(){
     const d = sn.exists() ? sn.data() : {};
     S.reads = (d.reads && typeof d.reads==='object') ? d.reads : {};
     S.stars = new Set(Array.isArray(d.stars) ? d.stars.filter(x=>typeof x==='string') : []);
+    D.setEnabled(d.diagOff!==true);               // reports are on unless this account switched them off; nothing is sent before this is known
     const inv = d.invisible===true;
     if(!S.stateLoaded || inv!==S.invisible){ S.stateLoaded=true; S.invisible=inv; setPresence(inv?'offline':'available'); }
     renderDmList(); paintEveryonePill(); repaintStars();
@@ -603,7 +638,7 @@ async function markRead(roomId){
   if(_lastMark[roomId] && t-_lastMark[roomId] < 8000) return;
   _lastMark[roomId]=t;
   try{ await setDoc(doc(db,'userState',S.uid), {reads:{[roomId]:Timestamp.fromMillis(t)}}, {merge:true}); }
-  catch(e){ /* non-fatal */ }
+  catch(e){ D.err('msg.markRead', e); /* non-fatal */ }
 }
 const readMs = roomId => tsMs(S.reads[roomId]);
 
@@ -732,6 +767,7 @@ async function prepareSharedKey(other){
   let fp;
   try{ fp = await fingerprintJwk(p.publicKey); }
   catch(e){
+    D.err('key.peer', e);
     flagPrivacy('badkey-'+other,'high','Invalid encryption key from '+shownName(other),
       'The key published for this person is not a valid P-256 public key. Nothing will be sent to them.');
     return null;
@@ -761,11 +797,12 @@ async function prepareSharedKey(other){
 async function openSafety(other){
   const p=prof(other), alert=S.keyAlerts.get(other);
   let mine='', theirs='';
-  try{ if(S.me.publicKey) mine=await fingerprintJwk(S.me.publicKey); if(p.publicKey) theirs=await fingerprintJwk(p.publicKey); }catch(_){}
+  try{ if(S.me.publicKey) mine=await fingerprintJwk(S.me.publicKey); if(p.publicKey) theirs=await fingerprintJwk(p.publicKey); }catch(_){ D.err('key.safety', _); }
   const fmt=h=>h?formatFingerprint(h,true):'—';
   const nm=esc(shownName(other));
   const body=openSheet(alert?'⚠ Encryption key changed':'Safety numbers', `
     ${alert?`<p class="help bad">The key ${nm} publishes is different from the one this device first saw. That is normal if they reset their key, and it is exactly what an interception looks like. <b>Sending to them is blocked</b> until you decide.</p>`:''}
+    ${alert?`<p class="help bad">If ${nm} (or anyone else) told you their account was lost, do not take their word for it. A stranger can say the same. Trust the new key only after you have checked it is really them in a way that cannot be faked, such as the numbers below read out over a call or in person.</p>`:''}
     <p class="help">Compare these numbers with ${nm} over a different channel (in person, or a call). If they match, nobody is in the middle. This device remembers the key it first saw.</p>
     <div class="grp"><h4>Your key</h4><div class="mono-fp" id="fpMine"></div></div>
     <div class="grp"><h4>${nm} (current)</h4><div class="mono-fp" id="fpTheirs"></div></div>
@@ -785,8 +822,26 @@ async function openSafety(other){
 }
 $('#lockChip').addEventListener('click', ()=>{ if(S.room.type==='dm') openSafety(S.room.otherUid); });
 
+const isIncognito = id => !!(S.threads.get(id) && S.threads.get(id).incognito===true);
+function paintIncognito(){
+  const on = S.room.type==='dm' && isIncognito(S.room.id);
+  const b=$('#btnIncog'), bar=$('#incogBar'); if(!b||!bar) return;
+  b.style.display = S.room.type==='dm' ? '' : 'none';
+  b.classList.toggle('on', on); b.setAttribute('aria-pressed', on?'true':'false'); b.textContent = on ? '🕶 Incognito: on' : '🕶 Incognito';
+  bar.hidden = !on;
+}
+async function toggleIncognito(){
+  if(S.room.type!=='dm') return;
+  const room=S.room, on=!isIncognito(room.id);
+  if(!confirm(on
+    ? 'Turn on incognito for this conversation?\n\nNew messages disappear for both of you one hour after they are sent. It applies to both of you, and either of you can turn it off.\n\nIt cannot stop screenshots or copies, and the encrypted leftovers stay in the database until the owner clears them.'
+    : 'Turn off incognito? New messages will stay. Messages already sent still disappear on their own schedule.')) return;
+  try{ await setDoc(doc(db,'dms',room.id), {participants:[S.uid,room.otherUid].sort(), incognito:on}, {merge:true}); }
+  catch(e){ D.err('msg.incognito', e); toast('Could not change incognito: '+(e.code||e.message),'bad'); }
+}
 function renderChatbar(){
   const r=S.room;
+  paintIncognito();
   const host=$('#chatAv');
   if(r.type==='everyone'){
     const h=el('div','hash','#'); h.id='chatAv'; host.replaceWith(h);
@@ -835,7 +890,7 @@ async function loadMyPrivate(){
   try{
     const sn=await getDoc(doc(db,'profilePrivate',S.uid));
     if(sn.exists()){ const d=sn.data(); S.myPrivate={links:cleanLinks(d.links), avail:cleanAvail(d.avail)}; }
-  }catch(e){ console.warn('profilePrivate', e.code); }
+  }catch(e){ D.err('prf.private', e); console.warn('profilePrivate', e.code); }
   // links an older version stored as "mutuals only" on the world-readable profile move to the private record now
   const legacy=(S.me.gameLinks||[]).filter(l=>l && l.visibility==='mutuals');
   if(legacy.length){
@@ -848,7 +903,7 @@ async function loadMyPrivate(){
       await b.commit();
       S.myPrivate.links=merged; S.me.gameLinks=keep;
       logLocal('privacy','Moved your mutuals-only game links to a record only mutual followers can read');
-    }catch(e){ console.warn('links migration', e.code); }
+    }catch(e){ D.err('prf.links', e); console.warn('links migration', e.code); }
   }
 }
 function allMyLinks(){
@@ -877,7 +932,7 @@ async function toggleStar(roomId, mid){
   const k=starKey(roomId,mid), has=S.stars.has(k);
   if(!has && S.stars.size>=200){ toast('You can star up to 200 messages. Remove some first.','warn',5000); return; }
   try{ await setDoc(doc(db,'userState',S.uid), {stars: has?arrayRemove(k):arrayUnion(k)}, {merge:true}); }
-  catch(e){ toast('Could not update stars: '+(e.code||e.message),'bad'); }
+  catch(e){ D.err('msg.star', e); toast('Could not update stars: '+(e.code||e.message),'bad'); }
 }
 function repaintStars(){
   $$('#msgs .m').forEach(w=>{
@@ -892,12 +947,12 @@ async function showMessageList(title, ids, opt={}){
   const body=openSheet(title,'<div id="mlList"><p class="help">Loading…</p></div>'+(opt.footer?`<p class="help">${esc(opt.footer)}</p>`:''));
   const host=$('#mlList',body);
   const col = room.type==='everyone' ? ['rooms','everyone','messages'] : ['dms',room.id,'messages'];
-  const snaps = await Promise.all(ids.map(id=>getDoc(doc(db,...col,id)).catch(()=>null)));
+  const snaps = await Promise.all(ids.map(id=>getDoc(doc(db,...col,id)).catch(D.p('msg.list',null))));
   host.innerHTML='';
   let n=0;
   for(let i=0;i<ids.length;i++){
     const sn=snaps[i]; if(!sn || !sn.exists()) continue;
-    const m={id:sn.id, ...sn.data()}; if(m.deleted) continue;
+    const m={id:sn.id, ...sn.data()}; if(m.deleted || isExpired(m, nowMs())) continue;
     let html;
     if(m.ct){ const env=await decryptRow2(m, room); html = env ? renderRich(env.b, env.r) : '<i>🔒 can’t read this message</i>'; }
     else html = renderRich(m.text, m.rich);
@@ -942,7 +997,7 @@ async function togglePin(mid){
   try{
     if(S.room.type==='everyone') await setDoc(doc(db,'rooms','everyone'), upd, {merge:true});
     else await updateDoc(doc(db,'dms',S.room.id), upd);
-  }catch(e){ toast('Could not change pins: '+(e.code||e.message),'bad'); }
+  }catch(e){ D.err('msg.pin', e); toast('Could not change pins: '+(e.code||e.message),'bad'); }
 }
 function repaintPins(){
   const pins=currentPins(), bar=$('#pinbar');
@@ -958,6 +1013,7 @@ async function openPinned(){
     {actionLabel: canPin()?'Unpin':null, onAction:id=>togglePin(id), emptyText:'Nothing is pinned.'});
 }
 $('#btnPins').addEventListener('click', openPinned);
+$('#btnIncog').addEventListener('click', toggleIncognito);
 $('#btnStars').addEventListener('click', openStarred);
 
 /* ===================== reply ===================== */
@@ -987,8 +1043,8 @@ async function quoteNode(q, room){
   const orig = rows.find(r=>r.id===q.id);
   const box=el('div','quote');
   box.appendChild(el('span','qn','↩ '+shownName(q.uid)));
-  const t = (orig && !orig.deleted) ? await previewOf(orig, room) : '';
-  box.appendChild(el('span','qt', t || ((orig && orig.deleted) ? 'message deleted' : 'earlier message')));
+  const t = (orig && !orig.deleted && !isExpired(orig, nowMs())) ? await previewOf(orig, room) : '';
+  box.appendChild(el('span','qt', t || ((orig && (orig.deleted || isExpired(orig, nowMs()))) ? 'message deleted' : 'earlier message')));
   box.addEventListener('click', ()=>{
     const n=$$('#msgs .m').find(x=>x.dataset.id===q.id);
     if(n){ n.scrollIntoView({block:'center'}); n.classList.add('flash'); setTimeout(()=>n.classList.remove('flash'),1200); }
@@ -1048,7 +1104,7 @@ async function submitEdit(body, rich){
     S.revSeen.set(ed.id, rev);
     S.editing=null; editor.innerHTML=''; if(!S.replyTo) $('#replybar').style.display='none'; syncFmtState();
     logLocal('message','Edited a message');
-  }catch(e){ toast('Edit failed: '+(e.code||e.message),'bad',6000); }
+  }catch(e){ D.err('msg.edit', e); toast('Edit failed: '+(e.code||e.message),'bad',6000); }
   finally{ $('#send').disabled=false; }
 }
 editor.addEventListener('keydown', e=>{ if(e.key==='Escape' && S.editing){ e.preventDefault(); cancelEdit(); } });
@@ -1064,7 +1120,7 @@ async function decryptRow(m, room){
   if(!keys) return null;
   try{
     return await decryptDm(keys, {ct:m.ct, iv:m.iv, v:m.v}, {threadId:room.id, msgId:m.id, senderUid:m.uid, rev:m.rev});
-  }catch(e){ return null; }
+  }catch(e){ D.err('key.decrypt', e); return null; }
 }
 /* decrypt -> parse -> VALIDATE the {b,r,f} envelope (a peer controls its contents) */
 async function decryptRow2(m, room){
@@ -1079,39 +1135,72 @@ async function decryptRow2(m, room){
   return env;
 }
 
+/* Incremental rendering (v1.7.0): the list used to be rebuilt from scratch on EVERY change (about 0.5 s per incoming message at 300 messages
+   on a normal CPU, seconds on a slow phone; measured with tools/perf.mjs). Now, when only the end of the list changed (a new message, an edit or
+   delete of one of the last 3, or the 300-message window sliding by a few), only that part is redrawn. Anything else, a different room, a DOM that
+   is no longer the one we drew, or identical rows (a caller asking for a refresh), takes the old full path. planRender() decides; see leafio-safe.js. */
 async function renderMessages(rows, room=S.room){
+  const allRows=rows;
+  clearTimeout(S.expTimer); S.expTimer=null;
+  const soon=nextExpiryIn(rows, nowMs());          // incognito: draw again the moment the next message expires
+  if(soon!==null) S.expTimer=setTimeout(()=>{ if(S.room.id===room.id) renderMessages(room.type==='everyone' ? S.everyoneCache : S.msgCache, room); }, Math.min(soon+300, 2147000000));
+  rows=allRows.filter(m=>!m.deleted && !isExpired(m, nowMs()));               // v1.7.1: a deleted message leaves no trace on screen (the database keeps an empty tombstone, which the rules require)
   const tok=++S.renderTok;                       // a newer render or a room switch supersedes this one
   const box=$('#msgs');
   const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 140;
   if(!rows.length){
     if(room.id!==S.room.id) return;
+    S.rm=null;
     box.innerHTML='<div class="stub">Nothing here yet.<br>Start the conversation.</div>';
     $('#typing').textContent=''; return;
   }
-  const nodes=[];
+  const sigs=rows.map(msgSig);
+  let plan=null, dropNode=null, tailStart=null;
+  const rm=S.rm;
+  if(rm && rm.roomId===room.id && box.firstChild===rm.first && box.lastChild===rm.last && box.childElementCount===rm.count){
+    plan=planRender(rm.sigs, sigs);
+    if(plan && plan.drop>0 && box.querySelector('.divider')) plan=null;      // an unread divider might have to move: do it the long way
+    if(plan){
+      const byId=new Map(); for(const k of box.children) if(k.dataset && k.dataset.id) byId.set(k.dataset.id,k);
+      if(plan.drop>0){ dropNode=byId.get(rm.ids[plan.drop]); if(!dropNode) plan=null; }
+      if(plan && rm.ids.length-(plan.drop+plan.cut)>0){ tailStart=byId.get(rm.ids[plan.drop+plan.cut]); if(!tailStart) plan=null; }
+    }
+  }
+  const cut=plan?plan.cut:0, head=!!(plan && plan.drop>0);
+  const nodes=[], headNodes=[];
   let lastUid=null, lastAt=0, lastDay='', dividerDone=false;
-  for(const m of rows){
+  for(let idx=0; idx<rows.length; idx++){
+    const m=rows[idx];
     const at=tsMs(m.createdAt);
     const day=fmtDay(at||nowMs());
+    const kept = !!plan && idx<cut && !(head && idx===0);        // not redrawn: only its effect on the grouping state is replayed
+    const out = (head && idx===0) ? headNodes : nodes;
     if(day!==lastDay){
-      const d=el('div','daysep'); d.append(el('div','ln'), el('div','tag',day), el('div','ln'));
-      nodes.push(d); lastDay=day; lastUid=null;
+      if(!kept){ const d=el('div','daysep'); d.append(el('div','ln'), el('div','tag',day), el('div','ln')); out.push(d); }
+      lastDay=day; lastUid=null;
     }
     // 1. per-user unread divider
     if(!dividerDone && S.roomReadMark && at>S.roomReadMark && m.uid!==S.uid){
-      const d=el('div','divider'); d.append(el('div','ln'), el('div','tag','Unread'), el('div','ln r'));
-      nodes.push(d); dividerDone=true; lastUid=null;
+      if(!kept){ const d=el('div','divider'); d.append(el('div','ln'), el('div','tag','Unread'), el('div','ln r')); out.push(d); }
+      dividerDone=true; lastUid=null;
     }
     const grouped = m.uid && m.uid===lastUid && (at-lastAt)<5*60000 && !m.deleted;
     S.legacyRx.set(m.id, m.reactions);
+    if(kept){ lastUid=m.deleted?null:m.uid; lastAt=at; continue; }
     let node;
     try{ node = await messageNode(m, grouped, at, room); }
-    catch(e){ console.warn('could not render a message', m.id, e); node = el('div','stub','⚠ This message could not be displayed.'); }
+    catch(e){ D.err('msg.render', e); console.warn('could not render a message', m.id, e); node = el('div','stub','⚠ This message could not be displayed.'); }
     if(tok!==S.renderTok || room.id!==S.room.id) return;
-    nodes.push(node);
+    out.push(node);
     lastUid=m.deleted?null:m.uid; lastAt=at;
   }
-  box.replaceChildren(...nodes);
+  if(plan){
+    if(head){ let n=box.firstChild; while(n && n!==dropNode){ const nx=n.nextSibling; n.remove(); n=nx; } dropNode.remove(); box.prepend(...headNodes); }
+    if(tailStart){ let n=tailStart; while(n.previousElementSibling && /\b(daysep|divider)\b/.test(n.previousElementSibling.className)) n=n.previousElementSibling;
+      while(n){ const nx=n.nextSibling; n.remove(); n=nx; } }
+    box.append(...nodes);
+  }else box.replaceChildren(...nodes);
+  S.rm={ roomId:room.id, sigs, ids:rows.map(r=>r.id), first:box.firstChild, last:box.lastChild, count:box.childElementCount };
   if(nearBottom) box.scrollTop=box.scrollHeight;
 }
 
@@ -1233,7 +1322,7 @@ function pollNode(m, poll){
 async function castVote(mid, opt, mine){
   const ref=doc(db,'rooms','everyone','messages',mid,'votes',S.uid);
   try{ if(mine===opt) await deleteDoc(ref); else await setDoc(ref,{opt, at:serverTimestamp()}); }
-  catch(e){ toast('Could not record your vote: '+(e.code||e.message),'bad',5000); }
+  catch(e){ D.err('msg.vote', e); toast('Could not record your vote: '+(e.code||e.message),'bad',5000); }
 }
 function openPollComposer(){
   if(S.room.type!=='everyone'){ toast('Polls can be created in #everyone.','warn'); return; }
@@ -1254,7 +1343,7 @@ function openPollComposer(){
       if(ms>0) poll.closesAt=nowMs()+ms;
       btn.disabled=true;
       try{ await addDoc(collection(db,'rooms','everyone','messages'), {uid:S.uid, createdAt:serverTimestamp(), text:q, poll}); close(); logLocal('message','Created a poll in #everyone'); }
-      catch(e){ btn.disabled=false; toast('Could not create the poll: '+(e.code||e.message),'bad',6000); }
+      catch(e){ D.err('msg.pollCreate', e); btn.disabled=false; toast('Could not create the poll: '+(e.code||e.message),'bad',6000); }
     }}].map(b=>b.act?b:{...b,act:close=>close()}));
 }
 $('#btnPoll').addEventListener('click', openPollComposer);
@@ -1269,7 +1358,7 @@ async function paintRating(){
     box.replaceChildren(el('span','stars','★'.repeat(full)+'☆'.repeat(5-full)), document.createTextNode(' '+r.value.toFixed(1)+' / 5'
       +(r.count!==null?' · '+r.count+(r.count===1?' rating':' ratings'):'')+(r.label?' · '+r.label:'')));
     box.setAttribute('aria-label','Rating '+r.value.toFixed(1)+' out of 5'); box.hidden=false;
-  }catch(_){ box.hidden=true; }
+  }catch(_){ D.err('prf.rating', _); box.hidden=true; }
 }
 
 /* ===================== reactions (7) =====================
@@ -1333,13 +1422,13 @@ async function toggleReaction(m, emo){
   try{
     if(mine) await deleteDoc(ref);
     else await setDoc(ref, {mid:m.id, emoji:emo, uid:S.uid, at:serverTimestamp()});
-  }catch(e){ toast('Could not react: '+e.code,'bad'); }
+  }catch(e){ D.err('msg.react', e); toast('Could not react: '+e.code,'bad'); }
 }
 
 /* ===================== delete (2) ===================== */
 async function deleteMessage(m){
   if(m.uid!==S.uid){ toast('You can only delete your own messages.','bad'); return; }
-  if(!confirm('Delete this message for everyone?\n\nIt will show as "This message was deleted". Other members will not be able to see that it was you.')) return;
+  if(!confirm('Delete this message for everyone?\n\nIt will disappear for everyone, and nobody will see that it was you.')) return;
   const base = S.room.type==='everyone' ? ['rooms','everyone','messages'] : ['dms',S.room.id,'messages'];
   try{
     // write-only audit entry (readable by the project owner in the console, by nobody in the app) AND the tombstone,
@@ -1355,7 +1444,7 @@ async function deleteMessage(m){
     });
     await b.commit();
     logLocal('message','Deleted a message in '+(S.room.type==='everyone'?'#everyone':'a DM'));
-  }catch(e){ toast('Delete failed: '+e.code,'bad'); }
+  }catch(e){ D.err('msg.delete', e); toast('Delete failed: '+e.code,'bad'); }
 }
 
 /* ===================== typing (18) ===================== */
@@ -1391,7 +1480,7 @@ async function pingTyping(){
   S.lastTypingWrite=t;
   try{
     await setDoc(doc(db,'typing',S.room.id,'who',S.uid), {at:Timestamp.fromMillis(t)});
-  }catch(_){}
+  }catch(_){ D.err('msg.typing', _); }
 }
 
 /* ===================== COMPOSER (14) ===================== */
@@ -1468,7 +1557,7 @@ function applyStyleToSelection(styles, focusEditor){
   if(!span){
     span=document.createElement('span'); span.dataset.fmt='1';
     try{ span.appendChild(range.extractContents()); range.insertNode(span); }
-    catch(e){ return; }                                                  // a selection spanning odd structure: do nothing
+    catch(e){ D.err('msg.format', e); return; }                          // a selection spanning odd structure: do nothing
   }
   if(styles.fontFamily){ span.style.fontFamily=styles.fontFamily; span.dataset.font=styles._font; }
   if(styles.fontSize){   span.style.fontSize=styles.fontSize;     span.dataset.size=styles._size; }
@@ -1526,7 +1615,9 @@ async function send(){
       const env = {b:body, r:rich, f:pendingFile||null};
       if(S.replyTo) env.q = {id:S.replyTo.id, uid:S.replyTo.uid};                  // the attachment is INSIDE the ciphertext
       const packed = await encryptDmV2(keys, JSON.stringify(env), {threadId:room.id, msgId:ref.id, senderUid:S.uid});
-      await setDoc(ref, {uid:S.uid, createdAt:serverTimestamp(), ct:packed.ct, iv:packed.iv, v:packed.v});
+      const row = {uid:S.uid, createdAt:serverTimestamp(), ct:packed.ct, iv:packed.iv, v:packed.v};
+      if(isIncognito(room.id)) row.expireAt = Timestamp.fromMillis(nowMs()+INCOG_MS);   // incognito: the rules require it, the page hides it after an hour
+      await setDoc(ref, row);
       await setDoc(doc(db,'dms',room.id), {
         participants:[S.uid,room.otherUid].sort(),
         lastMessageAt:serverTimestamp(), lastSender:S.uid
@@ -1541,6 +1632,7 @@ async function send(){
     editor.innerHTML=''; clearPendingFile(); clearReply(); syncFmtState();
     logLocal('message','Sent a message in '+(room.type==='everyone'?'#everyone':'a DM'));
   }catch(e){
+    D.err('msg.send', e);
     toast('Send failed: '+(e.code||e.message),'bad',6000);
   }finally{ $('#send').disabled=false; }
 }
@@ -1783,17 +1875,17 @@ function scanTextPrivacy(text, where){
   return hits.map(h=>({what:h.what, sev:h.sev}));
 }
 function runEnvironmentPrivacyChecks(){
-  const https = location.protocol==='https:' || location.hostname==='localhost';
-  if(!https) flagPrivacy('http','high','This page is not using HTTPS',
+  const https = location.protocol==='https:' || location.hostname==='localhost' || location.hostname==='127.0.0.1';
+  if(!https) D.err('env.http'), flagPrivacy('http','high','This page is not using HTTPS',
     'Everything you type can be read and altered in transit, and encryption features are disabled by the browser. Open the site over https://.');
-  if(!SUBTLE) flagPrivacy('subtle','high','Web Crypto is unavailable',
+  if(!SUBTLE) D.err('env.subtle'), flagPrivacy('subtle','high','Web Crypto is unavailable',
     'Your browser did not expose crypto.subtle, so direct messages cannot be end-to-end encrypted in this session.');
-  if(!window.isSecureContext) flagPrivacy('ctx','high','Insecure browsing context',
+  if(!window.isSecureContext) D.err('env.context'), flagPrivacy('ctx','high','Insecure browsing context',
     'The browser has marked this page as not secure. Storage and crypto guarantees do not hold here.');
   if(navigator.doNotTrack==='1' || navigator.globalPrivacyControl)
     flagPrivacy('dnt','low','Do Not Track is on','Leafio has no trackers to disable, but your signal is noted. Nothing here is shared with advertisers.');
   try{
-    if(!window.indexedDB) flagPrivacy('idb','med','Private storage unavailable',
+    if(!window.indexedDB) D.err('env.idb'), flagPrivacy('idb','med','Private storage unavailable',
       'IndexedDB is blocked, so your decryption key cannot be cached. You will be asked for your password on every visit.');
   }catch(e){}
   if(navigator.storage && navigator.storage.persisted){
@@ -1802,7 +1894,7 @@ function runEnvironmentPrivacyChecks(){
         'The browser may clear your cached decryption key under storage pressure. You would then need your password again — which is recoverable, unlike the key itself.');
     }).catch(()=>{});
   }
-  if(window.self!==window.top) flagPrivacy('frame','high','Leafio is running inside a frame',
+  if(window.self!==window.top) D.err('env.framed'), flagPrivacy('frame','high','Leafio is running inside a frame',
     'Another site has embedded Leafio, which is a classic clickjacking setup. Open it directly from its own address.');
   flagPrivacy('group','low','The #everyone channel is not encrypted',
     'Group messages are stored so that every signed-in member can read them, and the project owner can read them in the Firebase console. Only direct messages are end-to-end encrypted.');
@@ -1838,7 +1930,7 @@ function paintPrivacyBadge(){
 const NOTIF_KINDS = new Set(['follow-request','follow-accepted']);
 async function pushNotif(uid, type){
   try{ await addDoc(collection(db,'notifications',uid,'items'), {type, from:S.uid, createdAt:serverTimestamp(), read:false}); }
-  catch(e){}
+  catch(e){ D.err('prs.notif', e); }
 }
 function notifInfo(n){
   if(n.type==='follow-request' && typeof n.from==='string') return {ic:'👤', t:'New follow request', b:shownName(n.from)+' asked to follow you.'};
@@ -1984,7 +2076,7 @@ async function fillProfileFp(uid, body){
       b.addEventListener('click', ()=>openSafety(uid));
       host.after(b);
     }
-  }catch(_){ host.textContent='This key is not valid.'; }
+  }catch(_){ D.err('key.fingerprint', _); host.textContent='This key is not valid.'; }
 }
 function refreshOpenProfile(){
   if(S.openProfileUid && $('#pfRel')) paintRelActions(S.openProfileUid, $('#pfRel'));
@@ -2079,7 +2171,7 @@ function openDirectory(){
 
 /* ===================== TOP-BAR PANELS ===================== */
 $('#btnReq').addEventListener('click', ()=>{
-  openSheet('Follow requests', '<div id="rqIn"></div><div class="grp" style="margin-top:18px"><h4>Sent by you</h4><div id="rqOut"></div></div>');
+  openSheet('Follow requests', '<p class="help">Someone says they are a friend whose account was lost, or that this is their new account? Do not take their word for it, even if the name looks right. You may accept, but only after you have checked it is really them in another way (a call, or in person). Accepting lets them send you direct messages.</p><div id="rqIn"></div><div class="grp" style="margin-top:18px"><h4>Sent by you</h4><div id="rqOut"></div></div>');
   const hi=$('#rqIn'), ho=$('#rqOut');
   if(!S.reqIn.length) hi.appendChild(el('div','help','No incoming requests.'));
   for(const r of S.reqIn){
@@ -2116,7 +2208,7 @@ $('#btnNotif').addEventListener('click', async ()=>{
   }
   const batch=writeBatch(db); let k=0;
   for(const n of S.notifs) if(!n.read){ batch.update(doc(db,'notifications',S.uid,'items',n.id), {read:true}); k++; }
-  if(k) batch.commit().catch(()=>{});
+  if(k) batch.commit().catch(D.p('prs.directory'));
 });
 
 $('#btnPrivacy').addEventListener('click', ()=>{
@@ -2156,6 +2248,86 @@ $('#btnLogs').addEventListener('click', ()=>{
 /* ===================== SETTINGS ===================== */
 $('#btnSettings').addEventListener('click', ()=>openSettings('identity'));
 
+/* Statistics tab (v1.7.0). The numbers are written by the owner's `create-user.js usage` command, NOT live, and are estimates. Read only when the tab is opened.
+   Everything is drawn with textContent (never markup) from values that cleanUsage/cleanMyUsage have already reduced to numbers and fixed labels. */
+async function loadUsageSheet(body){
+  const box=$('#usBox',body); if(!box || box.dataset.loaded==='1') return; box.dataset.loaded='1';
+  let tot=null, mine=null;
+  try{
+    const [a,b]=await Promise.all([getDoc(doc(db,'config','usage')), getDoc(doc(db,'usage',S.uid))]);
+    if(a.exists()) tot=cleanUsage(a.data(), tsMs(a.data().asOf));
+    if(b.exists()) mine=cleanMyUsage(b.data(), tsMs(b.data().asOf));
+  }catch(e){
+    D.err('prf.stats', e); box.dataset.loaded='';
+    box.replaceChildren(el('p','help warn','Could not read the statistics just now. Close this and try again later.')); return;
+  }
+  const out=[];
+  if(!tot){
+    out.push(el('p','help','Not measured yet. These numbers come from a command the owner runs now and then; they are not live.'));
+  }else{
+    const st=usageState(tot, nowMs());
+    out.push(el('h4',null,'Your part'));
+    if(mine){
+      out.push(el('p',null,'About '+formatBytes(mine.totalBytes)+' of the database is yours.'));
+      for(const line of [mine.messages+' public messages ('+formatBytes(mine.messageBytes)+')', mine.dmMessages+' direct messages ('+formatBytes(mine.dmBytes)+')', 'Pictures: '+formatBytes(mine.pictureBytes), 'Profile: '+formatBytes(mine.profileBytes)]) out.push(el('div','help',line));
+    }else out.push(el('p','help','No personal numbers for you yet. They appear after the next measurement.'));
+    out.push(el('h4',null,'The whole database'));
+    out.push(el('p',null,'About '+formatBytes(tot.usedBytes)+' of '+formatBytes(tot.limitBytes)+' used ('+st.pct+' %). Free: about '+formatBytes(st.freeBytes)+'.'));
+    const bar=el('div','meter'); const fill=el('i'); fill.style.width=Math.max(1,Math.min(100,st.pct))+'%'; fill.style.background=st.warn?'var(--danger)':'var(--amber)'; bar.append(fill); out.push(bar);
+    for(const a of tot.areas) out.push(el('div','help',a.label+': '+formatBytes(a.bytes)+' ('+a.docs+' items)'));
+    if(st.full) out.push(el('p','help warn','Almost full: the owner needs to make space before more can be added.'));
+    else if(st.warn) out.push(el('p','help warn','Getting full (over 70 %). Tell the owner if you notice problems saving.'));
+    out.push(el('p','help','Measured '+(st.ageDays===0?'today':st.ageDays+' day'+(st.ageDays===1?'':'s')+' ago')+' ('+new Date(tot.asOfMs).toLocaleString()+') by the owner, not live. '+(st.stale?'This is more than a week old and may be out of date. ':'')+(tot.partial?'Some parts could not be measured, so the total is partly missing. ':'')+'The sizes are estimates from the content of each item; the real figure is higher because the database also stores search indexes.'));
+  }
+  box.replaceChildren(...out);
+}
+
+/* Owner only (the rules refuse everyone else): open the sealed reports with the owner key. The key string is read from the box, the box is emptied at once,
+   and the parsed key lives only in this function; nothing is kept after it returns. Every opened report is re-validated (any member can write a report). */
+let _dgOpened=[];
+async function openDiagReports(body){
+  const out=$('#dgOut',body), ta=$('#dgKey',body), btn=$('#dgOpen',body);
+  const secret=parseOwnerSecret(ta.value);
+  if(!secret){ out.replaceChildren(el('p','help warn','That is not an owner key. It starts with LFOK1. and has five parts.')); return; }
+  ta.value=''; btn.disabled=true; out.replaceChildren(el('p','help','Opening…'));
+  try{
+    const snap=await getDocs(query(collection(db,'diag'), orderBy('at','desc'), limit(300)));
+    const rows=[]; let unreadable=0;
+    for(const d of snap.docs){
+      const x=d.data(); const txt=await openSealed(secret, x);
+      let r=null; if(txt!==null){ try{ r=readReport(JSON.parse(txt)); }catch(_){ r=null; } }
+      if(!r){ unreadable++; continue; }
+      rows.push({id:d.id, at:tsMs(x.at), r});
+    }
+    _dgOpened=rows.map(x=>x.id);
+    const nodes=[el('p',null, rows.length+' report'+(rows.length===1?'':'s')+' opened'+(unreadable ? ', '+unreadable+' could not be opened with this key (sealed to another key, or damaged)' : '')+'.')];
+    for(const g of groupReports(rows)){
+      const box=el('div','grp');
+      const site=describeCode(g.s), cause=g.e ? describeCode(g.e) : null;
+      box.append(el('h4',null, g.s+'  '+site.title));
+      if(cause) box.append(el('div',null, 'Cause '+g.e+': '+cause.title));
+      box.append(el('div','help', g.count+'× in '+g.reports+' report'+(g.reports===1?'':'s')+' · last '+new Date(g.last).toLocaleString()+(g.pre ? ' · '+g.pre+' before sign-in' : '')));
+      box.append(el('div','help', 'Who: '+[...g.who].map(([w,n])=>w+(n>1?' ×'+n:'')).join('; ')));
+      if(g.hosts.size) box.append(el('div','help', 'Blocked or involved hosts: '+[...g.hosts].join(', ')));
+      if(g.details.size) box.append(el('div','help', 'Detail: '+[...g.details].join(', ')));
+      if(g.missing.size) box.append(el('div','help', 'Missing in the browser: '+[...g.missing].map(([k,n])=>k+(n>1?' ×'+n:'')).join(', ')));
+      box.append(el('div','help', site.hint)); if(cause) box.append(el('div','help', cause.hint));
+      nodes.push(box);
+    }
+    out.replaceChildren(...nodes);
+    $('#dgClear',body).disabled = !rows.length;
+  }catch(e){
+    out.replaceChildren(el('p','help warn','Could not read the reports: '+(e.code||'error')+'. Sign out and in again if the owner permission was added recently.'));
+  }finally{ btn.disabled=false; }
+}
+async function clearDiagReports(body){
+  if(!_dgOpened.length || !confirm('Delete the '+_dgOpened.length+' reports shown here? This cannot be undone.')) return;
+  try{
+    for(let i=0;i<_dgOpened.length;i+=400){ const b=writeBatch(db); for(const id of _dgOpened.slice(i,i+400)) b.delete(doc(db,'diag',id)); await b.commit(); }
+    _dgOpened=[]; $('#dgClear',body).disabled=true; $('#dgOut',body).replaceChildren(el('p','help','Deleted.'));
+  }catch(e){ toast('Could not delete: '+(e.code||e.message),'bad'); }
+}
+
 function openSettings(startTab='identity'){
   const me=S.me||{};
   const body = openSheet('Settings', `
@@ -2164,6 +2336,8 @@ function openSettings(startTab='identity'){
       <button class="tab" data-p="look">Name style</button>
       <button class="tab" data-p="links">Links</button>
       <button class="tab" data-p="security">Security</button>
+      <button class="tab" data-p="stats">Statistics</button>
+      ${S.isOwner?'<button class="tab" data-p="diag">Diagnostics</button>':''}
     </div>
 
     <div class="pane" data-p="identity">
@@ -2289,6 +2463,14 @@ function openSettings(startTab='identity'){
         <p class="help warn" style="margin-top:12px">Your DM key is re-locked with the new password automatically. If you forget your password there is no reset — the owner can issue a new one, but your existing encrypted DMs become permanently unreadable. That is what end-to-end means.</p>
       </div>
       <div class="grp">
+        <h4>Error reports</h4>
+        <p class="help">When something goes wrong, Leafio can send the owner a short anonymous note, encrypted so that only the owner can open it: an error code, the app version, your browser name and version, and yes/no facts about your browser settings. It never contains messages, keys, your handle or your account. Nothing is kept on this device.</p>
+        <label class="inline" style="gap:8px"><input type="checkbox" id="diagOn" ${D.enabled===false?'':'checked'} /> Send anonymous error reports</label>
+        <div class="inline" style="margin-top:8px"><button class="btn btn-ghost mini" id="diagSeen">What was sent this session</button></div>
+        <div class="help" id="diagSeenOut" style="margin-top:6px"></div>
+      </div>
+
+      <div class="grp">
         <h4>Encryption key</h4>
         <div class="stack">
           <div class="help" id="keyState"></div>
@@ -2297,6 +2479,20 @@ function openSettings(startTab='identity'){
         </div>
       </div>
     </div>
+
+    <div class="pane" data-p="stats">
+      <div class="grp" id="usBox"><p class="help">Loading…</p></div>
+    </div>
+
+    ${S.isOwner?`<div class="pane" data-p="diag">
+      <div class="grp">
+        <h4>Error reports</h4>
+        <p class="help">Paste your owner key to open the reports. It is used once, held only in memory, and removed from the box as soon as it is read. Reports carry codes, versions and yes/no facts only; see docs/ERROR_CODES.md.</p>
+        <textarea class="inp" id="dgKey" rows="2" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="LFOK1.…"></textarea>
+        <div class="inline" style="margin-top:8px;gap:8px"><button class="btn btn-primary mini" id="dgOpen">Open reports</button><button class="btn btn-danger mini" id="dgClear" disabled>Delete the reports shown</button></div>
+        <div id="dgOut" class="stack" style="margin-top:10px"></div>
+      </div>
+    </div>`:''}
   `, [{label:'Save profile', cls:'btn-primary', keep:true, act:(close,host,btn)=>saveProfile(close,host,btn)}], {wide:true});
 
   // tabs
@@ -2305,6 +2501,7 @@ function openSettings(startTab='identity'){
     $$('.pane',body).forEach(x=>x.classList.remove('on'));
     t.classList.add('on');
     $('.pane[data-p="'+t.dataset.p+'"]', body).classList.add('on');
+    if(t.dataset.p==='stats') loadUsageSheet(body);
   }));
   $('.tab[data-p="'+startTab+'"]', body).click();
 
@@ -2320,7 +2517,7 @@ function openSettings(startTab='identity'){
     const f=e.target.files[0]; if(!f) return;
     if(!f.type.startsWith('image/')){ toast('That is not an image.','bad'); return; }
     try{ pend[key]=await shrinkImage(f, AVATAR_PX); showPend(); toast('Picture ready — press Save profile.','good'); }
-    catch(err){ toast('Could not read that image.','bad'); }
+    catch(err){ D.err('prf.image', err); toast('Could not read that image.','bad'); }
   };
   $('#stPick',body).addEventListener('click', ()=>$('#stFile',body).click());
   $('#stFile',body).addEventListener('change', pickInto('photo'));
@@ -2354,14 +2551,28 @@ function openSettings(startTab='identity'){
     const t=cleanTheme({preset:$('#stTheme',body).value, accent: accentTouched ? $('#stAccent',body).value : null});
     S.me={...S.me, theme:t}; applyTheme();
     try{ await updateDoc(doc(db,'users',S.uid), {theme: t ? {preset:t.preset, accent:t.accent} : null}); }
-    catch(e){ toast('Could not save the theme: '+(e.code||e.message),'bad'); }
+    catch(e){ D.err('prf.theme', e); toast('Could not save the theme: '+(e.code||e.message),'bad'); }
   };
   $('#stTheme',body).addEventListener('change', saveTheme);
   $('#stAccent',body).addEventListener('change', ()=>{ accentTouched=true; saveTheme(); });
   $('#stThemeReset',body).addEventListener('click', ()=>{ accentTouched=false; $('#stTheme',body).value='default'; $('#stAccent',body).value='#e0a85c'; saveTheme(); });
+  // error reports: the switch lives on the account (not on this device); "what was sent" shows this session's reports in plain text; the owner gets a reader
+  $('#diagOn',body).addEventListener('change', async e=>{
+    const on=e.target.checked;
+    try{ await setDoc(doc(db,'userState',S.uid), {diagOff:!on}, {merge:true}); D.setEnabled(on); }
+    catch(err){ e.target.checked=!on; toast('Could not change that setting: '+(err.code||err.message),'bad'); }
+  });
+  $('#diagSeen',body).addEventListener('click', ()=>{
+    const sent=D.sent;
+    $('#diagSeenOut',body).replaceChildren(...(sent.length
+      ? sent.map(x=>el('div','help', new Date(x.at).toLocaleTimeString()+'  '+JSON.stringify(x.report)))
+      : [el('div','help', D.enabled===false ? 'Reporting is off: nothing is sent.' : 'Nothing has been sent this session.'+(D.queued ? ' '+D.queued+' waiting.' : ''))]));
+  });
+  if(S.isOwner){ $('#dgOpen',body).addEventListener('click', ()=>openDiagReports(body)); $('#dgClear',body).addEventListener('click', ()=>clearDiagReports(body)); }
+
   $('#stInvisible',body).addEventListener('change', async e=>{
     try{ await setDoc(doc(db,'userState',S.uid), {invisible:e.target.checked}, {merge:true}); }
-    catch(err){ toast('Could not change presence: '+(err.code||err.message),'bad'); e.target.checked=!e.target.checked; }
+    catch(err){ D.err('prf.presence', err); toast('Could not change presence: '+(err.code||err.message),'bad'); e.target.checked=!e.target.checked; }
   });
   paintPrev();
 
@@ -2477,6 +2688,7 @@ async function changePassword(body){
     if(st.pct<40) flagPrivacy('weakpw-'+nowMs(),'high','Your new password is weak',
       'Your password is what locks your direct-message key. A weak one is the shortest path into your encrypted messages.');
   }catch(e){
+    if(!(e.code==='auth/wrong-password'||e.code==='auth/invalid-credential')) D.err('prf.password', e);   // a mistyped current password is not a fault
     note.className='note err';
     note.textContent = e.code==='auth/wrong-password' || e.code==='auth/invalid-credential'
       ? 'Current password is not correct.'
@@ -2552,6 +2764,7 @@ async function saveProfile(close, body, btn){
     toast('Saved.','good');
     close();
   }catch(e){
+    D.err('prf.save', e);
     toast('Save failed: '+(e.code||e.message),'bad',6000);
   }finally{ btn.disabled=false; }
 }

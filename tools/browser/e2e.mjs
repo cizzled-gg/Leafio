@@ -1,7 +1,7 @@
 // Real-browser scenarios against the in-memory Firebase stub. Rules are NOT exercised here (see tests/rules.test.mjs).
 //   node tools/browser/e2e.mjs            # run all; exits 1 on any failure; screenshots in $SHOTS (default /tmp/leafio-shots)
 import { open, allWrites, allReads } from './harness.mjs'; import { checkRules } from '../rules-shape.mjs'; import { readFileSync, writeFileSync } from 'node:fs'; import { mkdirSync } from 'node:fs';
-import { generateIdentity, deriveDmKeys, encryptDmV2, decryptDm, fingerprintJwk } from '../../public/leafio-crypto.js';
+import { generateIdentity, deriveDmKeys, encryptDmV2, decryptDm, fingerprintJwk, generateOwnerKey, sealToOwner, openSealed } from '../../public/leafio-crypto.js';
 import { RED, BLUE, GREEN } from './jpegs.mjs';
 const SHOTS = process.env.SHOTS || '/tmp/leafio-shots'; mkdirSync(SHOTS, { recursive: true });
 const results = []; const check = (name, ok, extra = '') => { results.push({ name, ok }); console.log((ok ? 'PASS ' : 'FAIL ') + name + (ok ? '' : '  ' + extra)); };
@@ -100,6 +100,7 @@ const msgTexts = h => h.page.$$eval('#msgs .msg, #msgs [class*="msg"]', ns => ns
     await h.page.waitForTimeout(900);
     check('S2 key change: lock chip shows the warning', (await h.page.innerText('#lockChip')).includes('Key changed'), await h.page.innerText('#lockChip'));
     check('S2 key change: review sheet opened automatically', (await h.page.innerText('#sheetHost')).includes('Encryption key changed'));
+    check('S2 key change: the sheet warns not to believe "my account was lost" without checking', /account was lost, do not take their word/.test(await h.page.innerText('#sheetHost')));
     await h.page.screenshot({ path: SHOTS + '/s2-keychange.png' });
     await h.page.click('#sheetHost >> text=Keep blocked'); await h.page.waitForTimeout(300);
     await h.page.click('#editor'); await h.page.keyboard.type('should not go out'); await h.page.click('#send'); await h.page.waitForTimeout(700);
@@ -384,7 +385,7 @@ const h10 = await open({ accounts, store: seed() });                    // no ra
     check('S10 delete turns the message into a tombstone (no text, no uid)', m1.deleted === true && !('text' in m1) && !('uid' in m1), JSON.stringify(m1));
     const l1 = logs(st);
     check('S10 delete wrote exactly one audit entry (by, room, msgId, at)', l1.length === 1 && l1[0][1].by === 'uidA' && l1[0][1].room === 'everyone' && l1[0][1].msgId === 'm1' && typeof l1[0][1].at === 'number', JSON.stringify(l1));
-    check('S10 the tombstone is shown to readers', (await P.innerText('#msgs')).includes('This message was deleted'));
+    check('S10 a deleted message leaves nothing on screen (no row, no "was deleted" text)', !(await P.innerText('#msgs')).includes('This message was deleted') && !(await P.innerText('#msgs')).includes('delete me'));
     await P.evaluate(() => { globalThis.__FB.deny = p => p === 'rooms/everyone/messages/m2'; });      // the rules refuse this tombstone
     await P.hover('#msgs >> text=refused delete'); await P.click('#msgs button[title="Delete for everyone"]'); await P.waitForTimeout(500);
     st = await S(); const m2 = st['rooms/everyone/messages/m2'] || {};
@@ -557,6 +558,267 @@ const h10 = await open({ accounts, store: seed() });                    // no ra
     check('S13 the same save clears the old users.photo', st['users/uidA'].photo === null, String(st['users/uidA'].photo).slice(0, 30));
   } catch (e) { check('S13 scenario completed', false, e.message.split('\n')[0]); await P.screenshot({ path: SHOTS + '/s13-error.png' }).catch(() => {}); }
   check('S13 no page errors / console errors / CSP violations', h.problems.length === 0, h.problems.join(' || '));
+  await h.close();
+}
+
+// ---------- scenario 14: incremental message rendering (v1.7.0). Only the END of the list is redrawn, and the result is the same as a full redraw ----------
+{
+  const mkStore = n => { const st = { ...seed(), 'follows/f1': { from: 'uidA', to: 'uidB' }, 'follows/f2': { from: 'uidB', to: 'uidA' }, 'dms/uidA_uidB': { participants: ['uidA', 'uidB'], lastMessageAt: Date.now() - 1000, lastSender: 'uidB' } };
+    const now = Date.now(); for (let i = 0; i < n; i++) st['rooms/everyone/messages/m' + String(i).padStart(4, '0')] = { uid: ['uidB', 'uidB', 'uidC', 'uidB', 'uidC', 'uidC'][i % 6], createdAt: now - (n - i) * 20000, text: 'row ' + i + ' ' + ('word '.repeat(i % 7)) }; return st; };
+  const run = async (n, label, body) => {
+    const h = await open({ accounts, store: mkStore(n) });
+    try {
+      await login(h, 'alice', 'pw-alice'); const P = h.page;
+      const mark = () => P.evaluate(() => document.querySelectorAll('#msgs .m').forEach((el, i) => { el.__mark = i; }));
+      const marks = () => P.evaluate(() => [...document.querySelectorAll('#msgs .m')].map(el => el.__mark));
+      const html = () => P.evaluate(() => document.querySelector('#msgs').innerHTML);
+      const fullRedraw = async () => { await P.click('#dmList .row'); await P.waitForTimeout(350); await P.click('#rowEveryone'); await P.waitForFunction(() => document.querySelectorAll('#msgs .m').length > 5, null, { timeout: 8000 }); await P.waitForTimeout(500); return html(); };
+      const put = (path, doc) => P.evaluate(([p2, d]) => globalThis.__FB.put(p2, d), [path, doc]);
+      const settle = () => P.waitForTimeout(450);
+      await body({ P, mark, marks, html, fullRedraw, put, settle, check: (name, ok, extra) => check(`S14 ${label}: ${name}`, ok, extra) });
+    } catch (e) { check(`S14 ${label} completed`, false, e.message.split('\n')[0]); }
+    check(`S14 ${label}: no page errors / console errors / CSP violations`, h.problems.length === 0, h.problems.join(' || '));
+    await h.close();
+  };
+  await run(40, 'append and tail changes', async ({ P, mark, marks, html, fullRedraw, put, settle, check: c }) => {
+    await mark(); const m0 = await marks();
+    await put('rooms/everyone/messages/zz01', { uid: 'uidC', createdAt: Date.now() + 1000, text: 'LIVE ONE' }); await settle();
+    let mk = await marks();
+    c('a new message is drawn', (await P.innerText('#msgs')).includes('LIVE ONE'));
+    c('append: the 40 existing message nodes were kept (not rebuilt), one node added', mk.length === 41 && mk.slice(0, 40).every((x, i) => x === i) && mk[40] === undefined, JSON.stringify(mk.slice(-3)));
+    const live = await html(); const full = await fullRedraw();
+    c('append: the incrementally updated list is identical to a full redraw', live === full);
+    await mark();
+    await put('rooms/everyone/messages/zz01', { uid: 'uidC', createdAt: Date.now() + 1000, text: 'LIVE ONE edited', rev: 1 }); await settle();
+    mk = await marks();
+    c('an edit of the newest message is drawn', (await P.innerText('#msgs')).includes('LIVE ONE edited'));
+    c('tail edit: the older 40 nodes were kept', mk.length === 41 && mk.slice(0, 40).every((x, i) => x === i), JSON.stringify(mk.slice(-4)));
+    const live2 = await html(); const full2 = await fullRedraw();
+    c('tail edit: identical to a full redraw', live2 === full2);
+    await mark();
+    await put('rooms/everyone/messages/zz02', { uid: 'uidC', createdAt: Date.now() + 2000, text: 'tomb', deleted: true }); await settle();
+    await put('rooms/everyone/messages/zz01', { uid: 'uidC', createdAt: Date.now() + 1000, deleted: true }); await settle();
+    c('deleting the second-newest message removes it from the screen without a placeholder', !(await P.innerText('#msgs')).includes('This message was deleted') && !(await P.innerText('#msgs')).includes('LIVE ONE edited'));
+    const live3 = await html(); const full3 = await fullRedraw();
+    c('tombstones: identical to a full redraw', live3 === full3);
+    await mark();
+    await put('rooms/everyone/messages/m0003', { uid: 'uidB', createdAt: Date.now() - 40 * 20000 + 3 * 20000, text: 'OLD ROW CHANGED', rev: 1 }); await settle();
+    mk = await marks();
+    c('an edit far from the end is drawn', (await P.innerText('#msgs')).includes('OLD ROW CHANGED'));
+    c('an older change takes the full path (all nodes rebuilt)', mk.every(x => x === undefined), JSON.stringify(mk.slice(0, 6)));
+    const live4 = await html(); const full4 = await fullRedraw();
+    c('older change: identical to a full redraw', live4 === full4);
+  });
+  await run(300, 'a full 300-message window slides', async ({ P, mark, marks, html, fullRedraw, put, settle, check: c }) => {
+    await mark();
+    const firstText = await P.evaluate(() => document.querySelector('#msgs .m .text').innerText);
+    await put('rooms/everyone/messages/zz01', { uid: 'uidB', createdAt: Date.now() + 1000, text: 'SLID IN' }); await settle();
+    const mk = await marks();
+    c('the newest message is drawn', (await P.innerText('#msgs')).includes('SLID IN'));
+    c('the oldest message left the window', !(await P.innerText('#msgs')).includes(firstText.trim()) || firstText.trim() === '');
+    c('the list still holds 300 messages', mk.length === 300, String(mk.length));
+    c('sliding: the 298 middle nodes were kept, only the first row and the new row were rebuilt', mk.filter(x => x !== undefined).length === 298 && mk[1] === 2 && mk[298] === 299, JSON.stringify([mk.slice(0, 3), mk.slice(-3)]));
+    c('the new first message is drawn with its header (it is no longer "grouped")', await P.evaluate(() => { const f = document.querySelector('#msgs .m'); return !f.classList.contains('grouped') && !!f.querySelector('.head'); }));
+    const live = await html(); const full = await fullRedraw();
+    c('sliding: identical to a full redraw', live === full);
+  });
+}
+
+// ---------- scenario 15: the follow-requests sheet carries the "account was lost" warning ----------
+{
+  const h = await open({ accounts, store: { ...seed(), 'followRequests/uidB_uidA': { from: 'uidB', to: 'uidA', createdAt: Date.now() - 5000 } } });
+  try {
+    await login(h, 'alice', 'pw-alice');
+    await h.page.click('#btnReq'); await h.page.waitForTimeout(400);
+    const t = await h.page.innerText('#sheetHost');
+    check('S15 follow requests: warns not to take "my account was lost" on trust, and says accepting allows direct messages', /whose account was lost/.test(t) && /Do not take their word/.test(t) && /Accepting lets them send you direct messages/.test(t));
+    check('S15 follow requests: the request itself and its Accept button are still there', /Accept/.test(t) && (await h.page.$$('#sheetHost .reqrow')).length >= 1);
+  } catch (e) { check('S15 scenario completed', false, e.message.split('\n')[0]); }
+  check('S15 no page errors / console errors / CSP violations', h.problems.length === 0, h.problems.join(' || '));
+  await h.close();
+}
+
+// ---------- scenario 16: Settings -> Statistics (v1.7.0) shows the owner's snapshot as literal text, only my own numbers, and says it is not live ----------
+{
+  const day = 86400000, MB = 1048576;
+  const store = { ...seed(),
+    'config/usage': { asOf: Date.now() - 2 * day, limitBytes: 1024 * MB, usedBytes: 800 * MB, docs: 1234, skipped: ['users'],
+      areas: [{ id: 'dms', bytes: 500 * MB, docs: 900 }, { id: 'public', bytes: 200 * MB, docs: 300 }, { id: '<img src=x onerror=window.__pwn=1>', bytes: 5, docs: 1 }] },
+    'usage/uidA': { asOf: Date.now() - 2 * day, messages: 12, messageBytes: 4096, dmMessages: 3, dmBytes: 2048, pictureBytes: 51200, profileBytes: 1024, totalBytes: 58368 },
+    'usage/uidB': { asOf: Date.now() - 2 * day, messages: 777, messageBytes: 999999, dmMessages: 0, dmBytes: 0, pictureBytes: 0, profileBytes: 0, totalBytes: 999999 } };
+  const h = await open({ accounts, store }); const P = h.page;
+  try {
+    await login(h, 'alice', 'pw-alice');
+    await P.click('#btnSettings'); await P.waitForSelector('.tab[data-p="stats"]', { timeout: 4000 });
+    await P.click('.tab[data-p="stats"]'); await P.waitForSelector('#usBox .meter', { timeout: 4000 });
+    const t = await P.innerText('#usBox');
+    check('S16 statistics: my own part is shown (12 public, 3 direct, about 57 KB)', /About 57 KB of the database is yours/.test(t) && /12 public messages \(4 KB\)/.test(t) && /3 direct messages \(2 KB\)/.test(t), t.slice(0, 200));
+    check('S16 statistics: the whole database line, percentage and free space', /About 800 MB of 1 GB used \(78\.1 %\)\. Free: about 224 MB/.test(t), t.slice(0, 300));
+    check('S16 statistics: areas use the fixed labels; the hostile area id is dropped', /Direct messages: 500 MB \(900 items\)/.test(t) && /Public chat \(#everyone\): 200 MB/.test(t) && !/onerror|<img/.test(t));
+    check('S16 statistics: says it is not live, how old it is, partly measured, and warns over 70 %', /2 days ago/.test(t) && /not live/.test(t) && /partly missing/.test(t) && /Getting full \(over 70 %\)/.test(t));
+    check('S16 statistics: nothing from the page became markup (no img, nothing executed)', (await P.$$('#usBox img')).length === 0 && !(await P.evaluate(() => window.__pwn)));
+    check('S16 statistics: another person\'s numbers are never shown', !/777|999999|976 KB/.test(t));
+  } catch (e) { check('S16 scenario completed', false, e.message.split('\n')[0]); await P.screenshot({ path: SHOTS + '/s16-error.png' }).catch(() => {}); }
+  check('S16 no page errors / console errors / CSP violations', h.problems.length === 0, h.problems.join(' || '));
+  await h.close();
+}
+{
+  const h = await open({ accounts, store: seed() }); const P = h.page;
+  try {
+    await login(h, 'alice', 'pw-alice');
+    await P.click('#btnSettings'); await P.waitForSelector('.tab[data-p="stats"]', { timeout: 4000 }); await P.click('.tab[data-p="stats"]'); await P.waitForTimeout(500);
+    check('S16 statistics: before the first measurement it says so and shows no numbers', /Not measured yet/.test(await P.innerText('#usBox')) && (await P.$$('#usBox .meter')).length === 0);
+  } catch (e) { check('S16 empty scenario completed', false, e.message.split('\n')[0]); }
+  check('S16 empty: no page errors', h.problems.length === 0, h.problems.join(' || '));
+  await h.close();
+}
+
+// ---------- scenario 17: diagnostics (v1.7.0): codes, sealed owner-only reports, opt-out, the owner's reader ----------
+{
+  const OK = await generateOwnerKey(), OTHER = await generateOwnerKey();
+  const accts = { ...accounts, 'owen@wire.local': { uid: 'uidO', pw: 'pw-owen', claims: { member: true, owner: true } } };
+  const base = () => ({ ...seed(), 'users/uidO': { displayName: 'Owen', username: 'owen', status: '', bio: '' }, 'config/diagKey': { kid: OK.pub.kid, x: OK.pub.x, y: OK.pub.y },
+    'rooms/everyone/messages/m1': { uid: 'uidA', createdAt: Date.now() - 5000, text: 'refused delete' } });
+  const diagDocs = st => Object.entries(st).filter(([k]) => k.startsWith('diag/'));
+
+  // (a) a member hits a refused write: one sealed report, no account id, readable only with the owner key, shown in "what was sent"
+  {
+    const h = await open({ accounts: accts, store: base() }); const P = h.page; P.on('dialog', d => d.accept());
+    try {
+      await login(h, 'alice', 'pw-alice');
+      await P.evaluate(() => { globalThis.__FB.deny = p => p === 'rooms/everyone/messages/m1'; });
+      await P.hover('#msgs >> text=refused delete'); await P.click('#msgs button[title="Delete for everyone"]');
+      await P.waitForFunction(() => [...globalThis.__FB.store.keys()].some(k => k.startsWith('diag/')), null, { timeout: 8000 });
+      const st = await P.evaluate(() => Object.fromEntries(globalThis.__FB.store)); const dd = diagDocs(st);
+      check('S17 a failed action writes exactly one sealed report', dd.length === 1, JSON.stringify(dd.map(d => d[0])));
+      const doc1 = dd[0][1];
+      check('S17 the report has only the sealed fields: no account id, no handle', JSON.stringify(Object.keys(doc1).sort()) === JSON.stringify(['at', 'ct', 'epk', 'iv', 'k', 'v']) && !/uidA|alice|Alice/.test(JSON.stringify(doc1)), JSON.stringify(Object.keys(doc1)));
+      check('S17 the stored report contains no readable code or text', !/LF-|refused|delete/.test(JSON.stringify(doc1)));
+      const plain = JSON.parse(await openSealed(OK.secret, doc1));
+      check('S17 the owner key opens it: site LF-MSG-104, cause LF-DB-001, firefox-or-chromium family, flags present', plain.s === 'LF-MSG-104' && plain.e === 'LF-DB-001' && plain.d === 'permission-denied' && /^[a-z]+\/\d+$/.test(plain.b) && /^[01]{7}$/.test(plain.f) && plain.v === '1.8.0', JSON.stringify(plain));
+      check('S17 no message text or ids inside the report', !/refused|uid|alice/i.test(JSON.stringify(plain)));
+      check('S17 another key cannot open it', (await openSealed(OTHER.secret, doc1)) === null);
+      await P.click('#btnSettings'); await P.waitForSelector('.tab[data-p="security"]', { timeout: 4000 });
+      check('S17 a member has no Diagnostics tab', (await P.$$('.tab[data-p="diag"]')).length === 0);
+      await P.click('.tab[data-p="security"]'); await P.click('#diagSeen'); await P.waitForTimeout(200);
+      const seen = await P.innerText('#diagSeenOut');
+      check('S17 "what was sent" shows this session\'s report in plain text', /LF-MSG-104/.test(seen) && /LF-DB-001/.test(seen), seen.slice(0, 200));
+      check('S17 reporting is on by default (switch checked)', await P.$eval('#diagOn', n => n.checked));
+    } catch (e) { check('S17a scenario completed', false, e.message.split('\n')[0]); await P.screenshot({ path: SHOTS + '/s17a-error.png' }).catch(() => {}); }
+    check('S17a no page errors / console errors / CSP violations', h.problems.length === 0, h.problems.join(' || '));
+    await h.close();
+  }
+
+  // (b) the account switched reporting off: the same failure sends nothing
+  {
+    const h = await open({ accounts: accts, store: { ...base(), 'userState/uidA': { diagOff: true } } }); const P = h.page; P.on('dialog', d => d.accept());
+    try {
+      await login(h, 'alice', 'pw-alice');
+      await P.evaluate(() => { globalThis.__FB.deny = p => p === 'rooms/everyone/messages/m1'; });
+      await P.hover('#msgs >> text=refused delete'); await P.click('#msgs button[title="Delete for everyone"]'); await P.waitForTimeout(4200);
+      check('S17 with reporting switched off nothing is written', diagDocs(await P.evaluate(() => Object.fromEntries(globalThis.__FB.store))).length === 0);
+      await P.click('#btnSettings'); await P.waitForSelector('.tab[data-p="security"]'); await P.click('.tab[data-p="security"]');
+      check('S17 the switch shows off', !(await P.$eval('#diagOn', n => n.checked)));
+      await P.check('#diagOn'); await P.waitForTimeout(400);
+      check('S17 turning it back on is stored on the account (userState.diagOff = false)', (await P.evaluate(() => globalThis.__FB.store.get('userState/uidA'))).diagOff === false);
+    } catch (e) { check('S17b scenario completed', false, e.message.split('\n')[0]); }
+    check('S17b no page errors', h.problems.length === 0, h.problems.join(' || '));
+    await h.close();
+  }
+
+  // (c) before sign-in: the code is shown on screen for the person to read out (nothing can be written without an account)
+  {
+    const h = await open({ accounts: accts, store: base() }); const P = h.page;
+    try {
+      await P.goto(h.url, { waitUntil: 'load' }); await P.fill('#lgUser', 'alice'); await P.fill('#lgPass', 'wrong-password'); await P.click('#lgBtn'); await P.waitForTimeout(700);
+      const note = await P.innerText('#lgNote');
+      check('S17 a failed sign-in shows its code (place / cause)', /\(LF-AUTH-101 \/ LF-AUTH-001\)/.test(note), note);
+      const codes = await P.$eval('#lgCodes', n => ({ hidden: n.hidden, t: n.textContent }));
+      check('S17 the login page lists the code to tell the owner', !codes.hidden && /LF-AUTH-101 \/ LF-AUTH-001/.test(codes.t), JSON.stringify(codes));
+      check('S17 nothing was written to the database before sign-in', diagDocs(await P.evaluate(() => Object.fromEntries(globalThis.__FB.store))).length === 0);
+    } catch (e) { check('S17c scenario completed', false, e.message.split('\n')[0]); }
+    check('S17c no page errors', h.problems.length === 0, h.problems.join(' || '));
+    await h.close();
+  }
+
+  // (d) the owner's reader: only the owner account has the tab; the key opens the reports; hostile or foreign reports are not shown; delete removes what was shown
+  {
+    const mk = async (o, pub = OK.pub) => ({ ...(await sealToOwner(pub, JSON.stringify(o))), v: 1, at: Date.now() - 1000 });
+    const good = { s: 'LF-STO-101', e: 'LF-STO-001', n: 2, p: 0, v: '1.7.0', b: 'firefox/133', o: 'android', f: '0110110' };
+    const store = { ...base(), 'diag/d1': await mk(good), 'diag/d2': await mk({ ...good, n: 3 }), 'diag/d3': await mk({ s: '<img src=x onerror=window.__pwn=1>', n: 1 }),
+      'diag/d4': await mk(good, OTHER.pub) };
+    const h = await open({ accounts: accts, store }); const P = h.page;
+    P.on('dialog', d => d.accept());
+    try {
+      await login(h, 'owen', 'pw-owen');
+      await P.click('#btnSettings'); await P.waitForSelector('.tab[data-p="diag"]', { timeout: 4000 }); await P.click('.tab[data-p="diag"]');
+      await P.fill('#dgKey', 'not a key'); await P.click('#dgOpen');
+      check('S17 a malformed key is refused with a clear message', /not an owner key/.test(await P.innerText('#dgOut')));
+      await P.fill('#dgKey', OK.secret); await P.click('#dgOpen'); await P.waitForFunction(() => /opened/.test(document.querySelector('#dgOut').innerText), null, { timeout: 5000 });
+      const t = await P.innerText('#dgOut');
+      check('S17 the owner key opens the reports, grouped by code', /2 reports opened/.test(t) && /LF-STO-101/.test(t) && /5× in 2 reports/.test(t), t.slice(0, 300));
+      check('S17 it explains the code and the cause, who was hit, and what the browser lacked', /could not open the private browser storage/i.test(t) && /LF-STO-001/.test(t) && /firefox\/133 on android/.test(t) && /Missing in the browser: idb/.test(t), t.replace(/\n/g, ' | ').slice(0, 900));
+      check('S17 reports sealed to another key, or hostile content, are counted but never shown', /2 could not be opened/.test(t) && !/onerror|<img/.test(t) && !(await P.evaluate(() => window.__pwn)) && (await P.$$('#dgOut img')).length === 0);
+      check('S17 the key was removed from the box as soon as it was read', (await P.$eval('#dgKey', n => n.value)) === '');
+      await P.click('#dgClear'); await P.waitForTimeout(500);
+      const left = diagDocs(await P.evaluate(() => Object.fromEntries(globalThis.__FB.store))).map(d => d[0]).sort();
+      check('S17 delete removes exactly the reports that were opened', JSON.stringify(left) === JSON.stringify(['diag/d3', 'diag/d4']), JSON.stringify(left));
+    } catch (e) { check('S17d scenario completed', false, e.message.split('\n')[0]); await P.screenshot({ path: SHOTS + '/s17d-error.png' }).catch(() => {}); }
+    check('S17d no page errors / console errors / CSP violations', h.problems.length === 0, h.problems.join(' || '));
+    await h.close();
+  }
+}
+
+// ---------- scenario 18: incognito (v1.8.0): expired messages are hidden, new ones carry an expiry, either person can switch it off ----------
+{
+  const alice = await generateIdentity('pw-alice', 'uidA'), bob = await generateIdentity('pw-bob', 'uidB');
+  const tid = 'uidA_uidB', bobKeys = await deriveDmKeys(alice.pubJwk, bob.priv, tid, 'uidA', 'uidB');
+  const enc = async (id, word) => encryptDmV2(bobKeys, JSON.stringify({ b: word, r: null, f: null }), { threadId: tid, msgId: id, senderUid: 'uidB' });
+  const HOUR = 3600000, now = Date.now();
+  const row = async (id, word, createdAt, expireAt) => { const e = await enc(id, word); return { uid: 'uidB', createdAt, ct: e.ct, iv: e.iv, v: 2, ...(expireAt ? { expireAt } : {}) }; };
+  const store = { ...seed(),
+    'users/uidA': { displayName: 'Alice', username: 'alice', publicKey: alice.pubJwk }, 'userSecrets/uidA': { wrapped: alice.wrapped },
+    'users/uidB': { displayName: 'Bob', username: 'bob', publicKey: bob.pubJwk },
+    'follows/f1': { from: 'uidA', to: 'uidB' }, 'follows/f2': { from: 'uidB', to: 'uidA' },
+    'dms/uidA_uidB': { participants: ['uidA', 'uidB'], lastMessageAt: now - 60000, lastSender: 'uidB', incognito: true },
+    'dms/uidA_uidB/messages/mfresh': await row('mfresh', 'FRESHWORD', now - 60000, now + HOUR - 60000),
+    'dms/uidA_uidB/messages/mold': await row('mold', 'EXPIREDWORD', now - 2 * HOUR, now - HOUR),
+    'dms/uidA_uidB/messages/mplain': await row('mplain', 'PLAINWORD', now - 2 * HOUR, null),
+    'dms/uidA_uidB/messages/msoon': await row('msoon', 'SOONWORD', now - HOUR + 9000, now + 9000) };
+  const h = await open({ accounts, store }); const P = h.page; P.on('dialog', d => d.accept());
+  try {
+    await login(h, 'alice', 'pw-alice');
+    await P.click('#dmList .row'); await P.waitForTimeout(1200);
+    let t = await P.innerText('#msgs');
+    check('S18 an expired incognito message is not shown; fresh and ordinary ones are', t.includes('FRESHWORD') && t.includes('PLAINWORD') && !t.includes('EXPIREDWORD'), t.slice(0, 300));
+    check('S18 the incognito bar and the pressed button show it is on', !(await P.$eval('#incogBar', n => n.hidden)) && /Incognito: on/.test(await P.innerText('#btnIncog')) && (await P.$eval('#btnIncog', n => n.getAttribute('aria-pressed'))) === 'true');
+    check('S18 a message about to expire is still there, then disappears by itself (no reload)', t.includes('SOONWORD'), t.slice(0, 300));
+    await P.click('#editor'); await P.keyboard.type('incognito hello'); await P.click('#send'); await P.waitForTimeout(700);
+    const st = await P.evaluate(() => Object.fromEntries(globalThis.__FB.store));
+    const mine = Object.entries(st).filter(([k, v]) => k.startsWith('dms/uidA_uidB/messages/') && v.uid === 'uidA');
+    const ex = mine.length ? mine[0][1].expireAt : null;
+    check('S18 a message sent in incognito carries an expiry about an hour ahead', mine.length === 1 && typeof ex === 'number' && ex > Date.now() + 55 * 60000 && ex < Date.now() + 65 * 60000, JSON.stringify(mine.map(m => m[1].expireAt)));
+    check('S18 the expiry is outside the ciphertext only: the stored message still has just the allowed fields', mine.length === 1 && JSON.stringify(Object.keys(mine[0][1]).sort()) === JSON.stringify(['createdAt', 'ct', 'expireAt', 'iv', 'uid', 'v']), JSON.stringify(Object.keys((mine[0] || [0, {}])[1])));
+    await P.waitForFunction(() => !document.querySelector('#msgs').innerText.includes('SOONWORD'), null, { timeout: 12000 });
+    check('S18 an incognito message disappears from the screen when its hour is up', !(await P.innerText('#msgs')).includes('SOONWORD'));
+    await P.click('#btnIncog'); await P.waitForTimeout(500);
+    const st2 = await P.evaluate(() => Object.fromEntries(globalThis.__FB.store));
+    check('S18 either person can switch it off (stored on the thread); the bar goes away', st2['dms/uidA_uidB'].incognito === false && (await P.$eval('#incogBar', n => n.hidden)) && /^🕶 Incognito$/.test((await P.innerText('#btnIncog')).trim()), JSON.stringify(st2['dms/uidA_uidB']));
+    await P.click('#editor'); await P.keyboard.type('ordinary hello'); await P.click('#send'); await P.waitForTimeout(700);
+    const st3 = await P.evaluate(() => Object.fromEntries(globalThis.__FB.store));
+    const mine3 = Object.entries(st3).filter(([k, v]) => k.startsWith('dms/uidA_uidB/messages/') && v.uid === 'uidA');
+    check('S18 after switching off, new messages carry no expiry', mine3.length === 2 && mine3.filter(([, v]) => !('expireAt' in v)).length === 1, JSON.stringify(mine3.map(m => Object.keys(m[1]))));
+  } catch (e) { check('S18 scenario completed', false, e.message.split('\n')[0]); await P.screenshot({ path: SHOTS + '/s18-error.png' }).catch(() => {}); }
+  check('S18 no page errors / console errors / CSP violations', h.problems.length === 0, h.problems.join(' || '));
+  await h.close();
+}
+{
+  const h = await open({ accounts, store: seed() });
+  try {
+    await login(h, 'alice', 'pw-alice');
+    check('S18 in #everyone there is no incognito button', await h.page.$eval('#btnIncog', n => getComputedStyle(n).display === 'none') && await h.page.$eval('#incogBar', n => n.hidden));
+  } catch (e) { check('S18 everyone scenario completed', false, e.message.split('\n')[0]); }
+  check('S18 everyone: no page errors', h.problems.length === 0, h.problems.join(' || '));
   await h.close();
 }
 

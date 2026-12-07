@@ -35,6 +35,7 @@
       </div>
       <button type="submit" class="btn btn-primary" id="lgBtn">Enter</button>
       <div class="note err" id="lgNote"></div>
+      <div class="note" id="lgCodes" hidden style="font-size:12px;opacity:.8;margin-top:6px"></div>
     </form>
   </div>
 </div>
@@ -88,10 +89,12 @@
           </div>
         </div>
         <div class="spacer"></div>
+        <button class="chip-btn" id="btnIncog" type="button" aria-pressed="false" title="Incognito: new messages in this conversation disappear after one hour" style="display:none">🕶 Incognito</button>
         <button class="chip-btn" id="btnStars" title="Starred messages (only you see these)" aria-label="Starred messages (only you see these)">★ Starred</button>
         <span class="lock-chip open" id="lockChip">⚠ Not encrypted</span>
       </div>
 
+      <div id="incogBar" role="status" hidden style="padding:6px 14px;font-size:12px;background:var(--bg-3);border-bottom:1px solid var(--hair)">🕶 Incognito is on: new messages disappear for both of you one hour after they are sent.</div>
       <div id="pinbar" style="display:none"><button id="btnPins" type="button"></button></div>
       <div id="msgs"><div class="stub">Loading…</div></div>
       <div id="typing" aria-live="polite"></div>

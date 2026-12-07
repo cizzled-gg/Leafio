@@ -8,6 +8,7 @@
 #   LEAFIO_PROBE_SITE=https://<your preview site>                                  (adds the "is the site leaking files" checks)
 #   LEAFIO_PROBE_USER=<test handle> LEAFIO_PROBE_PASSWORD=<its password>           (checks that need a signed-in test account)
 #   LEAFIO_PROBE_WRITES=1                                                          (also try the abuse WRITES; leaves one deleted-message stub)
+#   LEAFIO_PERF=1           also run tools/perf.mjs (page weight at 1x / 4x / 6x slower CPU, about 4 minutes)
 #   LEAFIO_SKIP_CHECKALL=1  skip the 2-minute check-all (for quick reruns of the other sections)
 #   LEAFIO_AUTO_INSTALL=1   run `npm install` first if node_modules is missing (default: on inside a Codespace, off elsewhere)
 #
@@ -33,7 +34,7 @@ section() {   # section "<name>" <command...>   runs it, records PASS/FAIL, prin
   "$@" >"$out" 2>&1; rc=$?
   cat "$out"
   echo "---- $name: exit code $rc, $(( $(date +%s) - t0 )) s"
-  grep -E "^# (tests|pass|fail|skipped)|[0-9]+/[0-9]+ passed|rules cross-check:|^SKIPPED|^SYNTAX FAIL|^UNDEFINED" "$out" | sed 's/^/     key line: /' | cut -c1-200
+  grep -E "^(# |ℹ )(tests|pass|fail|skipped)|[0-9]+/[0-9]+ passed|rules cross-check:|^SKIPPED|^SYNTAX FAIL|^UNDEFINED" "$out" | sed 's/^/     key line: /' | cut -c1-200
   if [ "$rc" = 0 ] && grep -q '^SKIPPED' "$out"; then note "$name" "PARTIAL: exit 0 but a step was SKIPPED (see the key lines above); not a full pass"
   elif [ "$rc" = 0 ]; then note "$name" "PASS ($(( $(date +%s) - t0 )) s)"; else note "$name" "FAIL (exit $rc)"; fi
   rm -f "$out"
@@ -72,6 +73,10 @@ main() {
   else
     skip "firestore rules in the emulator (npm run test:rules)" "needs $([ -x node_modules/.bin/firebase ] || echo 'firebase-tools (run: npm install) ')$(command -v java >/dev/null 2>&1 || echo 'Java (Codespace: sudo apt-get update && sudo apt-get install -y default-jre-headless)')"
   fi
+
+  # 3a. how heavy the page is (about 4 minutes; opt-in): the numbers are only comparable with other runs on the same kind of machine
+  if [ "${LEAFIO_PERF:-0}" = 1 ]; then section "perf baseline (tools/perf.mjs: 300 messages at 1x / 4x / 6x slower CPU)" env PERF_CPU_NOTE="codespace=${CODESPACES:-no}" node tools/perf.mjs
+  else skip "perf baseline (tools/perf.mjs)" "set LEAFIO_PERF=1 to run it (about 4 minutes)"; fi
 
   # 3. the black-box probe against a TEST project
   if [ -n "${LEAFIO_PROBE_PROJECT:-}" ] && [ -n "${LEAFIO_PROBE_KEY:-}" ]; then

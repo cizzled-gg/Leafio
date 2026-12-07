@@ -54,7 +54,7 @@ const apply = (data, cur) => {
   }
   return out;
 };
-const wrapOut = (d) => { if (!d) return d; const o = {}; for (const [k, v] of Object.entries(d)) o[k] = (typeof v === 'number' && /(^|[a-z])(at|At|ts|Ts|Seen|seen|expires|Expires)$/.test(k) && v > 1e12) ? new Timestamp(v) : clone(v); return o; };
+const wrapOut = (d) => { if (!d) return d; const o = {}; for (const [k, v] of Object.entries(d)) o[k] = (typeof v === 'number' && /(^|[a-z])(at|At|ts|Ts|Seen|seen|expires|Expires|asOf)$/.test(k) && v > 1e12) ? new Timestamp(v) : clone(v); return o; };
 const snapOf = (path) => { const d = store.get(path); return { id: path.split('/').pop(), ref: { path }, exists: () => d !== undefined, data: () => wrapOut(d) }; };
 const parentOf = p => p.split('/').slice(0, -1).join('/');
 const runQuery = (qq) => {

@@ -22,6 +22,9 @@
 //   node create-user.js list
 //   node create-user.js passwd alice "a new passphrase" --yes   (also resets their DM key: old DMs are lost; --yes is required)
 //   node create-user.js reset-key alice --yes                   (new DM key, password unchanged; old DMs are lost; --yes is required)
+//   node create-user.js usage [--limit-mb 1024]            (v1.7: measure the database for the Statistics sheet; estimates; run about weekly)
+//   node create-user.js owner add alice | diag-keygen | diag-purge [--days N]   (v1.7: sealed error reports; see docs/ERROR_CODES.md)
+//   node create-user.js purge-expired                      (v1.8: delete incognito messages whose hour is over)
 //   node create-user.js disable alice / enable alice      (revocation switch, signs them out everywhere)
 //   node create-user.js remove alice
 //   node create-user.js migrate        <- run ONCE if you had accounts from the old script
@@ -37,6 +40,8 @@ import { getAuth } from 'firebase-admin/auth';
 import { getFirestore, FieldValue } from 'firebase-admin/firestore';
 import { PRESET_IDS, accentOk, BACKGROUND_IDS } from './public/leafio-theme.js';
 import { safePhoto } from './public/leafio-safe.js';
+import { measureUsage } from './tools/usage-core.mjs';
+import { generateOwnerKey } from './public/leafio-crypto.js';
 
 function loadCredential() {
   if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON_V2) {
@@ -176,6 +181,72 @@ async function removeUser(handle) {
   await db.collection('userSecrets').doc(user.uid).delete().catch(() => {});
   await db.collection('usernames').doc(h).delete().catch(() => {});
   console.log(`Removed @${h}. Their past messages remain in the database.`);
+}
+
+// v1.7.0: measure the database (counts + small samples, a few hundred reads at most) and write the snapshot the Statistics sheet shows.
+// config/usage = totals for everyone; usage/{uid} = one person's own numbers (only that person can read it). Sizes are estimates (see tools/usage-core.mjs).
+async function usageSnapshot() {
+  const mb = (() => { const i = process.argv.indexOf('--limit-mb'); const v = i > 0 ? Number(process.argv[i + 1]) : 1024; return Number.isFinite(v) && v > 0 ? v : 1024; })();
+  const col = p => p.startsWith('group:') ? db.collectionGroup(p.slice(6)) : db.collection(p);
+  const src = {
+    count: async (p, w) => (await (w ? col(p).where(w[0], w[1], w[2]) : col(p)).count().get()).data().count,
+    sample: async (p, n) => (await col(p).limit(n).get()).docs.map(d => d.data()),
+    get: async p => { const d = await db.doc(p).get(); return d.exists ? d.data() : null; },
+    list: async p => (await db.collection(p).listDocuments()).map(r => r.id),     // includes thread ids that exist only as parents of messages
+    uids: async () => (await auth.listUsers(1000)).users.map(u => u.uid)
+  };
+  const r = await measureUsage(src, { limitBytes: Math.round(mb * 1048576) });
+  const t = r.totals;
+  await db.doc('config/usage').set({ asOf: FieldValue.serverTimestamp(), limitBytes: t.limitBytes, usedBytes: t.usedBytes, docs: t.docs, areas: t.areas, skipped: t.skipped });
+  for (const [uid, u] of Object.entries(r.perUser)) await db.doc('usage/' + uid).set({ asOf: FieldValue.serverTimestamp(), ...u });
+  const pct = Math.round(t.usedBytes / t.limitBytes * 1000) / 10;
+  console.log(`Estimated use: ${(t.usedBytes / 1048576).toFixed(1)} MB of ${mb} MB (${pct} %), ${t.docs} documents, ${Object.keys(r.perUser).length} people.`);
+  console.log('Written: config/usage and usage/<uid> for every account. These are ESTIMATES (index entries are not counted, so the real figure is higher).');
+  if (t.skipped.length) console.log('Could not measure (skipped, the sheet will say "partly measured"): ' + t.skipped.join(', '));
+  if (pct >= 70) console.log('WARNING: more than 70 % of the free space is estimated to be used.');
+}
+
+// v1.7.0 diagnostics. `owner add <handle>` gives one account the right to read the sealed reports (it signs in again to pick it up).
+async function setOwner(handle, on) {
+  const h = clean(handle);
+  await patchClaims(await uidOf(h), { owner: on });
+  console.log(`@${h} ${on ? 'can now read the error reports' : 'can no longer read the error reports'} (takes effect at their next sign-in).`);
+}
+// `diag-keygen` makes a NEW owner key pair, publishes only the public half (config/diagKey) and prints the private string ONCE. Put it in your password manager.
+// Reports made from now on are sealed to the new key; reports sealed to an older key can only be opened with that older string, so forgetting it makes them unreadable.
+async function diagKeygen() {
+  const k = await generateOwnerKey();
+  await db.doc('config/diagKey').set({ kid: k.kid, x: k.pub.x, y: k.pub.y, at: FieldValue.serverTimestamp() });
+  console.log('New owner key published (id ' + k.kid + '). Reports from now on are sealed to it.');
+  console.log('\nYOUR OWNER KEY (shown once, not stored anywhere; save it in your password manager now):\n\n' + k.secret + '\n');
+  console.log('Open the reports in the app: Settings > Diagnostics > paste the key. Older reports need the key that was current when they were written.');
+}
+// `diag-purge [--days N]` deletes reports older than N days (default: all of them). Reports are small, but the free plan has no room to waste.
+async function diagPurge() {
+  const i = process.argv.indexOf('--days'); const days = i > 0 ? Number(process.argv[i + 1]) : 0;
+  if (!Number.isFinite(days) || days < 0) { console.error('Use: diag-purge [--days N]'); process.exit(1); }
+  const cutoff = new Date(Date.now() - days * 86400000);
+  let n = 0;
+  for (;;) {
+    const snap = await db.collection('diag').where('at', '<', cutoff).limit(400).get();
+    if (snap.empty) break;
+    const b = db.batch(); snap.docs.forEach(d => b.delete(d.ref)); await b.commit(); n += snap.size;
+  }
+  console.log(`Deleted ${n} report${n === 1 ? '' : 's'}${days ? ' older than ' + days + ' days' : ''}.`);
+}
+
+// v1.8.0: remove incognito messages whose expiry has passed (and tombstoned ones are left alone). Messages are hidden by the page after an hour already;
+// this frees the space. Run it now and then, or set a Firestore TTL policy on the collection group `messages`, field `expireAt` in the console (then this is not needed).
+async function purgeExpired() {
+  const now = new Date(); let n = 0;
+  for (const t of await db.collection('dms').listDocuments()) {
+    for (;;) {
+      const snap = await t.collection('messages').where('expireAt', '<', now).limit(400).get();
+      if (snap.empty) break;
+      const b = db.batch(); snap.docs.forEach(d => b.delete(d.ref)); await b.commit(); n += snap.size;
+    }
+  }
+  console.log(`Deleted ${n} expired incognito message${n === 1 ? '' : 's'}.`);
 }
 
 async function listUsers() {
@@ -380,6 +451,11 @@ const run = {
   enable:       () => setDisabled(a, false),
   remove:       () => removeUser(a),
   list:         () => listUsers(),
+  usage:        () => usageSnapshot(),
+  'purge-expired': () => purgeExpired(),
+  owner:        () => setOwner(b, clean(a) === 'add' ? true : clean(a) === 'remove' ? false : (console.error('Use: owner add|remove <handle>'), process.exit(1))),
+  'diag-keygen': () => diagKeygen(),
+  'diag-purge': () => diagPurge(),
   migrate:      () => migrate(),
   'migrate-keys': () => migrateKeys()
 }[cmd];
@@ -393,6 +469,11 @@ if (!run) {
     '  node create-user.js disable <handle> | enable <handle>',
     '  node create-user.js remove <handle>',
     '  node create-user.js list',
+    '  node create-user.js purge-expired                    (v1.8: delete incognito messages whose hour is over)',
+    '  node create-user.js owner add|remove <handle>        (v1.7: who may read the sealed error reports)',
+    '  node create-user.js diag-keygen                      (v1.7: new owner key for the error reports; prints the private key ONCE)',
+    '  node create-user.js diag-purge [--days N]            (v1.7: delete error reports older than N days; default all)',
+    '  node create-user.js usage [--limit-mb 1024]          (v1.7: measure the database; fills the Statistics sheet; run it once a week or so)',
     '  node create-user.js migrate                          (run once, for old accounts)',
     '  node create-user.js migrate-keys                     (run once after deploying the hardened rules)',
     '  node create-user.js migrate-members                  (run once: gives existing accounts the member claim)',

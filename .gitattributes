@@ -1,0 +1,5 @@
+# Keep line endings stable on every machine (a CRLF checkout on Windows breaks tools/*.sh and the rules text checks).
+* text=auto eol=lf
+*.sh text eol=lf
+*.zip binary
+*.bat text eol=crlf

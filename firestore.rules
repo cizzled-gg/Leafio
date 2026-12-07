@@ -52,7 +52,7 @@ service cloud.firestore {
           && request.resource.data.rev == resource.data.get('rev', 0) + 1
           && request.resource.data.editedAt == request.time
           && isStr(request.resource.data.ct, 24000)
-          && isStr(request.resource.data.iv, 16);
+          && request.resource.data.iv is string && request.resource.data.iv.size() == 16;   // exactly 12 bytes in base64
     }
     function publicEdit() {
       return changed().hasOnly(['text', 'rich', 'rev', 'editedAt'])
@@ -260,7 +260,8 @@ service cloud.firestore {
       allow update: if signedIn()
                     && uid() in resource.data.participants
                     && request.resource.data.participants == resource.data.participants
-                    && request.resource.data.keys().hasOnly(['participants', 'lastMessageAt', 'lastSender', 'pins'])
+                    && request.resource.data.keys().hasOnly(['participants', 'lastMessageAt', 'lastSender', 'pins', 'incognito'])
+                    && (!('incognito' in changed()) || request.resource.data.incognito is bool)
                     && (!('lastMessageAt' in changed()) || request.resource.data.lastMessageAt == request.time)
                     && (!('lastSender' in changed()) || request.resource.data.lastSender == uid())
                     && (!('pins' in changed()) || (request.resource.data.pins is list && request.resource.data.pins.size() <= 5));
@@ -271,13 +272,20 @@ service cloud.firestore {
         // ciphertext only: no plaintext, no top-level attachment, bounded size, both follow edges still present
         allow create: if signedIn() && uid() in parts()
                       && mutual(parts()[0], parts()[1])
-                      && request.resource.data.keys().hasOnly(['uid', 'createdAt', 'ct', 'iv', 'v'])
+                      && request.resource.data.keys().hasOnly(['uid', 'createdAt', 'ct', 'iv', 'v', 'expireAt'])
                       && request.resource.data.keys().hasAll(['uid', 'createdAt', 'ct', 'iv', 'v'])
+                      // incognito (v1.8.0): while the thread is incognito every new message MUST carry an expiry about an hour away (the window tolerates a wrong
+                      // phone clock); outside incognito an expiry is optional but must be in that same window. The page hides the message one hour after its SERVER time.
+                      && (!('expireAt' in request.resource.data)
+                          || (request.resource.data.expireAt is timestamp
+                              && request.resource.data.expireAt >= request.time + duration.value(30, 'm')
+                              && request.resource.data.expireAt <= request.time + duration.value(90, 'm')))
+                      && ('expireAt' in request.resource.data || get(/databases/$(database)/documents/dms/$(threadId)).data.get('incognito', false) != true)
                       && request.resource.data.uid == uid()
                       && request.resource.data.createdAt == request.time
                       && request.resource.data.v == 2
                       && isStr(request.resource.data.ct, 24000)
-                      && isStr(request.resource.data.iv, 16);       // 12 bytes -> 16 base64 characters
+                      && request.resource.data.iv is string && request.resource.data.iv.size() == 16;   // exactly 12 bytes -> 16 base64 characters (was: at most 16, so a 4-character iv was accepted; found by the first emulator run, 2026-12-04)
         // author-only: edit (rev + 1) or tombstone. (Messages written before envelope v2 may also carry file/reactions/text.)
         allow update: if signedIn() && uid() in parts()
                       && resource.data.uid == uid()
@@ -361,10 +369,35 @@ service cloud.firestore {
     match /userState/{u} {
       allow read:  if signedIn() && uid() == u;
       allow write: if signedIn() && uid() == u
-                   && request.resource.data.keys().hasOnly(['reads', 'stars', 'invisible'])
+                   && request.resource.data.keys().hasOnly(['reads', 'stars', 'invisible', 'diagOff'])
                    && (!('stars' in request.resource.data)
                        || (request.resource.data.stars is list && request.resource.data.stars.size() <= 200))
-                   && (!('invisible' in request.resource.data) || request.resource.data.invisible is bool);
+                   && (!('invisible' in request.resource.data) || request.resource.data.invisible is bool)
+                   && (!('diagOff' in request.resource.data) || request.resource.data.diagOff is bool);
+    }
+
+    // Diagnostics (v1.7.0): sealed error reports. Any member can ADD one (write-only); only the OWNER account (custom claim `owner`, set by create-user.js) can read
+    // or delete them. A report is encrypted in the browser to the owner's public key and carries no account id and no handle: only the fields below exist.
+    match /diag/{id} {
+      allow create: if signedIn()
+                    && request.resource.data.keys().hasOnly(['k', 'epk', 'iv', 'ct', 'v', 'at'])
+                    && request.resource.data.keys().hasAll(['k', 'epk', 'iv', 'ct', 'v', 'at'])
+                    && request.resource.data.v == 1
+                    && request.resource.data.at == request.time
+                    && request.resource.data.k is string && request.resource.data.k.size() == 8
+                    && request.resource.data.epk is map && request.resource.data.epk.keys().hasOnly(['x', 'y'])
+                    && isStr(request.resource.data.epk.x, 50) && isStr(request.resource.data.epk.y, 50)
+                    && isStr(request.resource.data.iv, 24) && isStr(request.resource.data.ct, 1400);
+      allow get, list, delete: if signedIn() && request.auth.token.get('owner', false) == true;
+      allow update: if false;
+    }
+
+    // Statistics (v1.7.0): the owner's `create-user.js usage` writes each person's own numbers here. Only that person reads them; nobody writes from the app.
+    // (The whole-database totals live in config/usage, which members can already read.)
+    match /usage/{u} {
+      allow get:    if signedIn() && uid() == u;
+      allow list:   if false;
+      allow write:  if false;
     }
 
     // A notification carries only a kind and the sender's uid; the page composes the text.

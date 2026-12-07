@@ -538,3 +538,6 @@ kbd{
 #lgRating{margin:-12px 0 18px;color:var(--text-2);font-size:13px;}
 #lgRating .stars{color:var(--amber);letter-spacing:1px;}
 #lgRating[hidden]{display:none;}
+
+/* incognito (v1.8.0) */
+.chip-btn.on{background:var(--bg-4);border-color:var(--amber);color:var(--amber);}

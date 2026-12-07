@@ -183,3 +183,54 @@ export async function decryptDm(keys, row, ctx) {
   const pt = await subtle().decrypt(alg, key, unb64(row.ct));
   return td.decode(pt);
 }
+
+/* ---------- owner-sealed diagnostics (v1.7.0) ----------
+   An error report is encrypted IN THE USER'S BROWSER to the owner's public key, so nothing readable is ever stored and nobody but the owner's private key can open it.
+   Sealed box: ephemeral ECDH P-256 -> HKDF-SHA256 (salt = key id, info = "leafio-diag-v1") -> AES-256-GCM, AAD = "leafio-diag-v1|<key id>".
+   The owner's private key is ONE string kept in a password manager: "LFOK1.<kid>.<d>.<x>.<y>" (base64url parts). It is never stored by the page.
+   A one-time key is just a fresh pair: `create-user.js diag-keygen` publishes a new public key (config/diagKey); reports sealed to an old key stay
+   readable only to whoever still holds that old private string, so forgetting it makes them permanently unreadable. */
+export const b64u = buf => b64(buf).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+export const unb64u = s => { s = String(s); return unb64(s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - s.length % 4) % 4)); };
+const B64U43 = /^[A-Za-z0-9_-]{43}$/, KID = /^[0-9a-f]{8}$/;
+const diagAad = kid => te.encode('leafio-diag-v1|' + kid);
+const diagHkdf = async (bits, kid) => {
+  const hk = await subtle().importKey('raw', bits, 'HKDF', false, ['deriveKey']);
+  return subtle().deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: te.encode(kid), info: te.encode('leafio-diag-v1') }, hk, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+};
+export function validOwnerPub(p) { return !!p && typeof p === 'object' && KID.test(p.kid) && B64U43.test(p.x) && B64U43.test(p.y); }
+
+export async function generateOwnerKey() {
+  const kp = await subtle().generateKey(ECDH, true, ['deriveBits']);
+  const j = await subtle().exportKey('jwk', kp.privateKey);
+  const kid = toHex(await subtle().digest('SHA-256', te.encode(j.x + '.' + j.y))).slice(0, 8);
+  return { kid, pub: { kid, x: j.x, y: j.y }, secret: ['LFOK1', kid, j.d, j.x, j.y].join('.') };
+}
+export function parseOwnerSecret(s) {
+  const p = String(s || '').trim().split('.');
+  if (p.length !== 5 || p[0] !== 'LFOK1' || !KID.test(p[1]) || !p.slice(2).every(x => B64U43.test(x))) return null;
+  return { kid: p[1], d: p[2], x: p[3], y: p[4] };
+}
+
+/* seal: plaintext string -> { k, epk:{x,y}, iv, ct } (all strings; this is the whole stored document apart from the server time and format number) */
+export async function sealToOwner(pub, plaintext) {
+  if (!validOwnerPub(pub)) throw new Error('bad owner public key');
+  const eph = await subtle().generateKey(ECDH, true, ['deriveBits']);
+  const ej = await subtle().exportKey('jwk', eph.publicKey);
+  const op = await subtle().importKey('jwk', { kty: 'EC', crv: 'P-256', x: pub.x, y: pub.y, ext: true }, ECDH, false, []);
+  const key = await diagHkdf(await subtle().deriveBits({ name: 'ECDH', public: op }, eph.privateKey, 256), pub.kid);
+  const iv = rnd(12);
+  const ct = await subtle().encrypt({ name: 'AES-GCM', iv, additionalData: diagAad(pub.kid) }, key, te.encode(String(plaintext)));
+  return { k: pub.kid, epk: { x: ej.x, y: ej.y }, iv: b64(iv), ct: b64(ct) };
+}
+/* open: owner's secret string + stored document -> plaintext, or null when it is not for this key or was tampered with */
+export async function openSealed(secret, env) {
+  try {
+    const o = typeof secret === 'string' ? parseOwnerSecret(secret) : secret;
+    if (!o || !env || env.k !== o.kid || !env.epk || !B64U43.test(env.epk.x) || !B64U43.test(env.epk.y)) return null;
+    const priv = await subtle().importKey('jwk', { kty: 'EC', crv: 'P-256', x: o.x, y: o.y, d: o.d, ext: true }, ECDH, false, ['deriveBits']);
+    const ep = await subtle().importKey('jwk', { kty: 'EC', crv: 'P-256', x: env.epk.x, y: env.epk.y, ext: true }, ECDH, false, []);
+    const key = await diagHkdf(await subtle().deriveBits({ name: 'ECDH', public: ep }, priv, 256), o.kid);
+    return td.decode(await subtle().decrypt({ name: 'AES-GCM', iv: unb64(env.iv), additionalData: diagAad(o.kid) }, key, unb64(env.ct)));
+  } catch (_) { return null; }
+}

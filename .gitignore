@@ -4,3 +4,9 @@ my-accounts*.json
 .wrangler/
 .dev.vars
 *.log
+.nocommit/
+logs/
+*.zip
+firestore-debug.log
+ui-debug.log
+*-debug.log
