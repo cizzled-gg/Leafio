@@ -13,7 +13,7 @@ for f in public/*.js create-user.js tools/*.mjs tools/smoke/*.mjs tests/*.mjs; d
 done
 bash -n tools/setup-preview.sh || { echo "SYNTAX FAIL tools/setup-preview.sh"; fail=1; }
 echo "== 2. unit + end-to-end tests (no network)"
-node --test tests/crypto.test.mjs tests/safe.test.mjs tests/idle.test.mjs tests/theme.test.mjs tests/rules-shape.test.mjs tests/probe.test.mjs tests/setup-preview.test.mjs tests/migrate-avatars.test.mjs tests/emoji.test.mjs tests/create-user-warn.test.mjs tests/render-plan.test.mjs tests/usage-core.test.mjs tests/usage-safe.test.mjs tests/diag.test.mjs tests/incognito.test.mjs || fail=1
+node --test tests/crypto.test.mjs tests/safe.test.mjs tests/idle.test.mjs tests/theme.test.mjs tests/rules-shape.test.mjs tests/probe.test.mjs tests/setup-preview.test.mjs tests/migrate-avatars.test.mjs tests/emoji.test.mjs tests/create-user-warn.test.mjs tests/render-plan.test.mjs tests/usage-core.test.mjs tests/usage-safe.test.mjs tests/diag.test.mjs tests/incognito.test.mjs tests/lag-guard.test.mjs || fail=1
 echo "== 3. undefined names + use-before-declaration (TypeScript checker; ONLY 'clipboardData' on window is expected)"
 TSC="${TSC:-$(command -v tsc || true)}"
 [ -z "$TSC" ] && [ -f node_modules/typescript/bin/tsc ] && TSC=node_modules/typescript/bin/tsc

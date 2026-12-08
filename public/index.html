@@ -12,7 +12,7 @@
 <link rel="stylesheet" href="./style.css" />
 </head>
 <body>
-<div id="aurora"><span></span><span></span><span></span></div>
+<div id="aurora"></div>
 <div id="grain"></div>
 
 <!-- ===================== LOGIN ===================== -->
@@ -67,6 +67,7 @@
         </div>
         <div class="sec">Direct <button id="btnFind" title="Find people" aria-label="Find people">＋</button></div>
         <div id="dmList"></div>
+        <div class="dm-load" id="dmLoad" role="status" aria-live="polite"><span class="spin" aria-hidden="true"></span><span>Loading your conversations…</span></div>
         <div class="empty-hint" id="dmHint">No conversations yet. Tap ＋ to find people — you both need to follow each other before a DM opens.</div>
       </div>
       <div id="me-bar">

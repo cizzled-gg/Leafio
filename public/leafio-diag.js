@@ -13,7 +13,7 @@
 
    CODES ARE FOREVER: add new ones at the end of an area, never renumber or reuse. docs/ERROR_CODES.md is generated from this file (tools/gen-error-codes.mjs). */
 
-export const APP_VERSION = '1.8.0';
+export const APP_VERSION = '1.8.1';
 
 export const AREAS = {
   AUTH: 'Sign-in', KEY: 'Encryption keys', DB: 'Database', NET: 'Network and blocking', STO: 'Browser storage',

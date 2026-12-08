@@ -1,4 +1,4 @@
-# LEAFIO (v1.8.0; the older "Mk 2.x" labels below are builds v1.x under their old names)
+# LEAFIO (v1.8.1; the older "Mk 2.x" labels below are builds v1.x under their old names)
 
 A small invite-only chat website with end-to-end encrypted direct messages and no e-mail address required.
 Accounts are created by the owner; people sign in with a handle and a password.

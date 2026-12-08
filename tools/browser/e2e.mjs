@@ -1,6 +1,7 @@
 // Real-browser scenarios against the in-memory Firebase stub. Rules are NOT exercised here (see tests/rules.test.mjs).
 //   node tools/browser/e2e.mjs            # run all; exits 1 on any failure; screenshots in $SHOTS (default /tmp/leafio-shots)
 import { open, allWrites, allReads } from './harness.mjs'; import { checkRules } from '../rules-shape.mjs'; import { readFileSync, writeFileSync } from 'node:fs'; import { mkdirSync } from 'node:fs';
+import { APP_VERSION } from '../../public/leafio-diag.js';
 import { generateIdentity, deriveDmKeys, encryptDmV2, decryptDm, fingerprintJwk, generateOwnerKey, sealToOwner, openSealed } from '../../public/leafio-crypto.js';
 import { RED, BLUE, GREEN } from './jpegs.mjs';
 const SHOTS = process.env.SHOTS || '/tmp/leafio-shots'; mkdirSync(SHOTS, { recursive: true });
@@ -695,7 +696,7 @@ const h10 = await open({ accounts, store: seed() });                    // no ra
       check('S17 the report has only the sealed fields: no account id, no handle', JSON.stringify(Object.keys(doc1).sort()) === JSON.stringify(['at', 'ct', 'epk', 'iv', 'k', 'v']) && !/uidA|alice|Alice/.test(JSON.stringify(doc1)), JSON.stringify(Object.keys(doc1)));
       check('S17 the stored report contains no readable code or text', !/LF-|refused|delete/.test(JSON.stringify(doc1)));
       const plain = JSON.parse(await openSealed(OK.secret, doc1));
-      check('S17 the owner key opens it: site LF-MSG-104, cause LF-DB-001, firefox-or-chromium family, flags present', plain.s === 'LF-MSG-104' && plain.e === 'LF-DB-001' && plain.d === 'permission-denied' && /^[a-z]+\/\d+$/.test(plain.b) && /^[01]{7}$/.test(plain.f) && plain.v === '1.8.0', JSON.stringify(plain));
+      check('S17 the owner key opens it: site LF-MSG-104, cause LF-DB-001, firefox-or-chromium family, flags present', plain.s === 'LF-MSG-104' && plain.e === 'LF-DB-001' && plain.d === 'permission-denied' && /^[a-z]+\/\d+$/.test(plain.b) && /^[01]{7}$/.test(plain.f) && plain.v === APP_VERSION, JSON.stringify(plain));
       check('S17 no message text or ids inside the report', !/refused|uid|alice/i.test(JSON.stringify(plain)));
       check('S17 another key cannot open it', (await openSealed(OTHER.secret, doc1)) === null);
       await P.click('#btnSettings'); await P.waitForSelector('.tab[data-p="security"]', { timeout: 4000 });
@@ -819,6 +820,31 @@ const h10 = await open({ accounts, store: seed() });                    // no ra
     check('S18 in #everyone there is no incognito button', await h.page.$eval('#btnIncog', n => getComputedStyle(n).display === 'none') && await h.page.$eval('#incogBar', n => n.hidden));
   } catch (e) { check('S18 everyone scenario completed', false, e.message.split('\n')[0]); }
   check('S18 everyone: no page errors', h.problems.length === 0, h.problems.join(' || '));
+  await h.close();
+}
+
+// ---------- scenario 19: while the DM list is still arriving a spinner says so (v1.8.1); no spinner once it is here ----------
+{
+  const st = { ...seed(), 'follows/f1': { from: 'uidA', to: 'uidB' }, 'follows/f2': { from: 'uidB', to: 'uidA' }, 'dms/uidA_uidB': { participants: ['uidA', 'uidB'], lastMessageAt: Date.now() - 1000 } };
+  const h = await open({ accounts, store: st }); const P = h.page;
+  try {
+    await P.addInitScript(() => { globalThis.__FB_LAG = { dms: 2500 }; });
+    await P.goto(h.url, { waitUntil: 'load' });
+    await P.fill('#lgUser', 'alice'); await P.fill('#lgPass', 'pw-alice'); await P.click('#lgBtn');
+    await P.waitForSelector('#app.on', { timeout: 8000 }); await P.waitForTimeout(900);
+    check('S19 before the conversation list arrives a loading spinner is visible, and the "no conversations" hint is not', await P.$eval('#dmLoad', n => getComputedStyle(n).display !== 'none' && !!n.querySelector('.spin')) && await P.$eval('#dmHint', n => getComputedStyle(n).display === 'none'));
+    check('S19 the spinner is announced politely to screen readers', await P.$eval('#dmLoad', n => n.getAttribute('role') === 'status' && n.getAttribute('aria-live') === 'polite'));
+    await P.waitForFunction(() => getComputedStyle(document.querySelector('#dmLoad')).display === 'none', null, { timeout: 8000 });
+    check('S19 when it arrives the spinner goes and the conversation row shows', (await P.innerText('#dmList')).includes('Bob'));
+  } catch (e) { check('S19 scenario completed', false, e.message.split('\n')[0]); await P.screenshot({ path: SHOTS + '/s19-error.png' }).catch(() => {}); }
+  check('S19 no page errors', h.problems.length === 0, h.problems.join(' || '));
+  await h.close();
+}
+{
+  const h = await open({ accounts, store: seed() });
+  try { await login(h, 'alice', 'pw-alice');
+    check('S19 with no conversations at all: spinner gone, hint shown', await h.page.$eval('#dmLoad', n => getComputedStyle(n).display === 'none') && await h.page.$eval('#dmHint', n => getComputedStyle(n).display !== 'none'));
+  } catch (e) { check('S19 empty scenario completed', false, e.message.split('\n')[0]); }
   await h.close();
 }
 

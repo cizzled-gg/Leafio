@@ -1,6 +1,6 @@
 # Leafio error codes
 
-Generated from `public/leafio-diag.js` for app version 1.8.0. **Do not edit by hand** (`node tools/gen-error-codes.mjs`). Codes are forever: new ones are added at the end of an area, none is renumbered or reused.
+Generated from `public/leafio-diag.js` for app version 1.8.1. **Do not edit by hand** (`node tools/gen-error-codes.mjs`). Codes are forever: new ones are added at the end of an area, none is renumbered or reused.
 
 A problem has up to two codes: the **place** it happened (a "site", numbered 101 and up) and the **reason** (a "cause", numbered 001 to 099). Example: `LF-MSG-102 / LF-DB-001` means "sending a message failed because the database refused it".
 

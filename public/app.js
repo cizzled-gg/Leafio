@@ -177,7 +177,7 @@ const S = {
   profiles:new Map(), avatars:new Map(),
   following:new Set(), followers:new Set(),
   reqIn:[], reqOut:[],
-  threads:new Map(),
+  threads:new Map(), dmLoaded:{threads:false, fw1:false, fw2:false},
   reads:{}, room:{type:'everyone', id:'everyone'},
   unsub:{}, unreadCounts:{}, roomReadMark:0,
   notifs:[], privacyFlags:new Map(), typingTimers:new Map(), lastTypingWrite:0,
@@ -547,13 +547,13 @@ function startPresence(){
 /* ===================== FOLLOWS + REQUESTS ===================== */
 function watchFollows(){
   S.unsub.fw1 = onSnapshot(query(collection(db,'follows'), where('from','==',S.uid)), snap=>{
-    S.following = new Set(snap.docs.map(d=>d.data().to));
+    S.following = new Set(snap.docs.map(d=>d.data().to)); S.dmLoaded.fw1=true;
     renderDmList(); refreshOpenProfile();
-  });
+  }, ()=>{ S.dmLoaded.fw1=true; renderDmList(); });
   S.unsub.fw2 = onSnapshot(query(collection(db,'follows'), where('to','==',S.uid)), snap=>{
-    S.followers = new Set(snap.docs.map(d=>d.data().from));
+    S.followers = new Set(snap.docs.map(d=>d.data().from)); S.dmLoaded.fw2=true;
     renderDmList(); refreshOpenProfile();
-  });
+  }, ()=>{ S.dmLoaded.fw2=true; renderDmList(); });
 }
 const isMutual = uid => S.following.has(uid) && S.followers.has(uid);
 
@@ -605,9 +605,10 @@ function watchThreads(){
     snap=>{
       S.threads.clear();
       snap.forEach(d=>S.threads.set(d.id, {id:d.id, ...d.data()}));
+      S.dmLoaded.threads=true;
       renderDmList(); repaintPins(); paintIncognito();
     },
-    err=>{ if(err.code!=='permission-denied') toast('Thread sync: '+err.code,'bad'); }
+    err=>{ S.dmLoaded.threads=true; renderDmList(); if(err.code!=='permission-denied') toast('Thread sync: '+err.code,'bad'); }
   );
 }
 function watchEveryone(){
@@ -689,7 +690,10 @@ function renderDmList(){
     r.addEventListener('click', ()=>openRoom({type:'dm', id:it.tid, otherUid:it.uid}));
     host.appendChild(r);
   }
-  $('#dmHint').style.display = items.length? 'none':'block';
+  // until the three lists the rows are built from have all arrived, say so: an empty list must not look like lost conversations
+  const loading = !(S.dmLoaded.threads && S.dmLoaded.fw1 && S.dmLoaded.fw2);
+  $('#dmLoad').style.display = loading ? 'flex' : 'none';
+  $('#dmHint').style.display = (!loading && !items.length) ? 'block' : 'none';
 }
 
 $('#rowEveryone').addEventListener('click', ()=>openRoom({type:'everyone', id:'everyone'}));

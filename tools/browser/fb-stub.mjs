@@ -111,7 +111,8 @@ export const onSnapshot = (target, cb, errCb) => {
   logRead(target.__doc ? 'get' : 'list', target.__doc ? target.path : (target.__q ? target.col.path : target.path));
   const w = { target, cb: typeof cb === 'function' ? cb : (cb && cb.next) || (() => {}) };
   watchers.add(w);
-  setTimeout(() => { try { w.cb(target.__doc ? snapOf(target.path) : runQuery(target)); } catch (e) { console.error('snapshot cb', e); if (errCb) errCb(e); } }, 0);
+  const lagMs = (globalThis.__FB_LAG && globalThis.__FB_LAG[target.__doc ? target.path : (target.__q ? target.col.path : target.path)]) || 0;   // test hook: slow first snapshot of one path
+  setTimeout(() => { try { w.cb(target.__doc ? snapOf(target.path) : runQuery(target)); } catch (e) { console.error('snapshot cb', e); if (errCb) errCb(e); } }, lagMs);
   return () => watchers.delete(w);
 };
 `;
